@@ -1,0 +1,6 @@
+[package]
+name = "fleetr-pki"
+version = "0.0.0"
+edition = "2021"
+description = "Built-in CA and short-lived certificates: issuing, rotation, rustls mutual-auth configs."
+publish = false
