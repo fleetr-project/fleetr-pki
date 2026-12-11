@@ -4,3 +4,7 @@ version = "0.0.0"
 edition = "2021"
 description = "Built-in CA and short-lived certificates: issuing, rotation, rustls mutual-auth configs."
 publish = false
+
+[dependencies]
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = "0.23.49"
