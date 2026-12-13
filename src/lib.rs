@@ -119,7 +119,8 @@ impl Ca {
     }
 
     /// Loads a CA written by [`Ca::to_pem`]. Fails with `Error::BadPem` when the text has no
-    /// certificate or no key, and with a certificate error when the key does not match.
+    /// certificate or no key, when the certificate is not a CA (basicConstraints CA:TRUE and
+    /// keyCertSign), or when the key does not match the certificate.
     pub fn from_pem(text: &str) -> Result<Ca, Error> {
         let mut cert = None;
         let mut key = None;
@@ -134,6 +135,15 @@ impl Ca {
         }
         let (cert, key) = cert.zip(key).ok_or(Error::BadPem)?;
         let (_, parsed) = x509_parser::parse_x509_certificate(&cert).map_err(|_| Error::BadPem)?;
+        if !parsed.is_ca()
+            || parsed
+                .key_usage()
+                .ok()
+                .flatten()
+                .is_none_or(|u| !u.value.key_cert_sign())
+        {
+            return Err(Error::BadPem);
+        }
         // The signing key must be the certificate's own key, or issued leaves would not chain.
         if parsed.public_key().subject_public_key.data.as_ref() != key.public_key_raw() {
             return Err(Error::BadPem);
@@ -455,7 +465,6 @@ mod tests {
         panic!("handshake did not finish");
     }
 
-    // Handshakes check expiry against the real clock, so these certs are issued at the real now.
     #[test]
     fn reloaded_ca_issues_leaves_trusted_by_the_original() {
         let ca = Ca::generate("fleetr-ca", t0(), Duration::from_secs(3600)).unwrap();
@@ -495,8 +504,20 @@ mod tests {
         // Certificate of A with the key of B must not load.
         let mixed = format!("{}{}", cert_of(&pem_a), key_of(&pem_b));
         assert!(matches!(Ca::from_pem(&mixed), Err(Error::BadPem)));
+        // A leaf certificate with its own key is not a CA.
+        let leaf = a.issue("node-1", t0(), Duration::from_secs(60)).unwrap();
+        let leaf_pem = format!(
+            "{}{}",
+            pem::encode(&pem::Pem::new("CERTIFICATE", leaf.cert.as_ref().to_vec())),
+            pem::encode(&pem::Pem::new(
+                "PRIVATE KEY",
+                leaf.key.secret_pkcs8_der().to_vec()
+            ))
+        );
+        assert!(matches!(Ca::from_pem(&leaf_pem), Err(Error::BadPem)));
     }
 
+    // Handshakes check expiry against the real clock, so these certs are issued at the real now.
     #[test]
     fn mutual_tls_handshake() {
         let now = SystemTime::now();
