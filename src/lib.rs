@@ -28,6 +28,8 @@ pub enum Error {
     Tls(rustls::Error),
     /// The requested validity is zero or does not fit in a certificate.
     BadValidity,
+    /// The CA's own validity has ended, so it can no longer issue.
+    CaExpired,
 }
 
 impl fmt::Display for Error {
@@ -36,6 +38,7 @@ impl fmt::Display for Error {
             Error::Cert(e) => write!(f, "certificate generation failed: {e}"),
             Error::Tls(e) => write!(f, "tls: {e}"),
             Error::BadValidity => write!(f, "invalid certificate validity"),
+            Error::CaExpired => write!(f, "the CA certificate has expired"),
         }
     }
 }
@@ -59,6 +62,7 @@ impl From<rustls::Error> for Error {
 pub struct Ca {
     issuer: Issuer<'static, KeyPair>,
     cert: CertificateDer<'static>,
+    not_after: SystemTime,
 }
 
 /// A leaf certificate for one identity, with its private key.
@@ -93,13 +97,20 @@ impl Ca {
         params.distinguished_name.push(DnType::CommonName, name);
         params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-        validity_params(&mut params, now, validity)?;
+        let not_after = validity_params(&mut params, now, validity)?;
         let key = KeyPair::generate()?;
         let cert = params.self_signed(&key)?.der().clone();
         Ok(Ca {
             issuer: Issuer::new(params, key),
             cert,
+            not_after,
         })
+    }
+
+    /// When the CA certificate expires. webpki does not check trust-anchor expiry, so
+    /// `issue` enforces it instead.
+    pub fn not_after(&self) -> SystemTime {
+        self.not_after
     }
 
     /// The CA certificate, the trust anchor every peer needs.
@@ -108,13 +119,18 @@ impl Ca {
     }
 
     /// Issues a leaf certificate for `identity` (subject CN and DNS SAN), valid for both
-    /// server and client authentication, from `now` for `validity`.
+    /// server and client authentication, from `now` for `validity`. The leaf's `not_after` is
+    /// clamped to the CA's; once `now` reaches the CA's `not_after` this returns
+    /// `Error::CaExpired`.
     pub fn issue(
         &self,
         identity: &str,
         now: SystemTime,
         validity: Duration,
     ) -> Result<Leaf, Error> {
+        if now >= self.not_after {
+            return Err(Error::CaExpired);
+        }
         let mut params = CertificateParams::new(vec![identity.to_string()])?;
         params.distinguished_name = DistinguishedName::new();
         params.distinguished_name.push(DnType::CommonName, identity);
@@ -124,7 +140,8 @@ impl Ca {
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
-        let not_after = validity_params(&mut params, now, validity)?;
+        let not_after = validity_params(&mut params, now, validity)?.min(self.not_after);
+        params.not_after = not_after.into();
         let key = KeyPair::generate()?;
         let cert = params.signed_by(&key, &self.issuer)?.der().clone();
         Ok(Leaf {
@@ -279,6 +296,49 @@ mod tests {
             "node-1",
             t0() + 2 * HOUR
         )));
+    }
+
+    #[test]
+    fn leaf_never_outlives_ca() {
+        let ca = Ca::generate("fleetr-ca", t0(), 2 * HOUR).unwrap();
+        assert_eq!(ca.not_after(), t0() + 2 * HOUR);
+        let leaf = ca.issue("node-1", t0() + HOUR, 4 * HOUR).unwrap();
+        assert_eq!(leaf.not_after, ca.not_after());
+        verify_client(
+            ca.cert(),
+            &leaf.cert,
+            t0() + 2 * HOUR - Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(is_expired(verify_client(
+            ca.cert(),
+            &leaf.cert,
+            t0() + 3 * HOUR
+        )));
+        // Near CA expiry the clamped leaf is due for renewal.
+        assert!(leaf.needs_renewal(
+            t0() + 2 * HOUR - Duration::from_secs(60),
+            Duration::from_secs(600)
+        ));
+        // A leaf that already fits inside the CA is not clamped.
+        let short = ca.issue("node-2", t0(), HOUR).unwrap();
+        assert_eq!(short.not_after, t0() + HOUR);
+    }
+
+    #[test]
+    fn expired_ca_refuses_to_issue() {
+        let ca = Ca::generate("fleetr-ca", t0(), 2 * HOUR).unwrap();
+        assert!(ca
+            .issue("node-1", t0() + 2 * HOUR - Duration::from_secs(1), HOUR)
+            .is_ok());
+        assert!(matches!(
+            ca.issue("node-1", t0() + 2 * HOUR, HOUR),
+            Err(Error::CaExpired)
+        ));
+        assert!(matches!(
+            ca.issue("node-1", t0() + 3 * HOUR, HOUR),
+            Err(Error::CaExpired)
+        ));
     }
 
     #[test]
