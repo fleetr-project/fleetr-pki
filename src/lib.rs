@@ -4,20 +4,26 @@
 //! the system clock. Only the rustls configs check expiry against the real clock at handshake
 //! time, which is rustls' own behavior.
 
+use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyPair, KeyUsagePurpose,
+    Issuer, KeyPair, KeyUsagePurpose, SerialNumber,
 };
-use rustls::client::danger::ServerCertVerifier;
-use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{ResolvesClientCert, WebPkiServerVerifier};
 use rustls::crypto::{aws_lc_rs, CryptoProvider};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
-use rustls::server::WebPkiClientVerifier;
-use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
+use rustls::sign::CertifiedKey;
+use rustls::{
+    CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName as RootHint,
+    RootCertStore, ServerConfig, SignatureScheme,
+};
 
 /// Certificates start this long before `now`, so peers whose clocks lag slightly accept them.
 const BACKDATE: Duration = Duration::from_secs(60);
@@ -32,6 +38,8 @@ pub enum Error {
     CaExpired,
     /// The PEM text is not a CA certificate with the matching signing key.
     BadPem,
+    /// The revocation list text, or a revocation entry, is malformed.
+    BadRevocationList,
 }
 
 impl fmt::Display for Error {
@@ -42,6 +50,7 @@ impl fmt::Display for Error {
             Error::BadValidity => write!(f, "invalid certificate validity"),
             Error::CaExpired => write!(f, "the CA certificate has expired"),
             Error::BadPem => write!(f, "not a CA certificate with its matching signing key"),
+            Error::BadRevocationList => write!(f, "malformed revocation list"),
         }
     }
 }
@@ -61,17 +70,48 @@ impl From<rustls::Error> for Error {
 }
 
 /// A certificate authority: a self-signed CA certificate and its signing key.
-// shortcut: the CA key is persisted unencrypted (`to_pem`); encrypt at rest when the key leaves a trusted host.
+///
+/// At-rest story for the CA key (decision): `to_pem` writes it unencrypted. The caller must store
+/// the text with mode 0600 on a trusted host only; this crate does no file I/O and does not
+/// encrypt.
+// shortcut: no passphrase-encrypted PKCS#8 for the CA key; revisit when the CA key must leave a trusted host (e.g. backups or a shared secret store).
 pub struct Ca {
     issuer: Issuer<'static, KeyPair>,
     cert: CertificateDer<'static>,
     not_after: SystemTime,
 }
 
+/// What a leaf certificate may be used for, reflected in its extended key usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Usage {
+    /// TLS server authentication only.
+    Server,
+    /// TLS client authentication only.
+    Client,
+    /// Both; for peers that dial and accept (Raft, API, agent traffic).
+    Peer,
+}
+
+impl Usage {
+    fn ekus(self) -> Vec<ExtendedKeyUsagePurpose> {
+        match self {
+            Usage::Server => vec![ExtendedKeyUsagePurpose::ServerAuth],
+            Usage::Client => vec![ExtendedKeyUsagePurpose::ClientAuth],
+            Usage::Peer => vec![
+                ExtendedKeyUsagePurpose::ServerAuth,
+                ExtendedKeyUsagePurpose::ClientAuth,
+            ],
+        }
+    }
+}
+
 /// A leaf certificate for one identity, with its private key.
 #[derive(Debug)]
 pub struct Leaf {
     pub identity: String,
+    /// Unique serial of this certificate; the name used to revoke it.
+    pub serial: u128,
+    pub usage: Usage,
     pub cert: CertificateDer<'static>,
     pub key: PrivatePkcs8KeyDer<'static>,
     pub not_after: SystemTime,
@@ -170,13 +210,24 @@ impl Ca {
         &self.cert
     }
 
-    /// Issues a leaf certificate for `identity` (subject CN and DNS SAN), valid for both
-    /// server and client authentication, from `now` for `validity`. The leaf's `not_after` is
-    /// clamped to the CA's; once `now` reaches the CA's `not_after` this returns
-    /// `Error::CaExpired`.
+    /// Issues a [`Usage::Peer`] leaf; see [`Ca::issue_with`].
     pub fn issue(
         &self,
         identity: &str,
+        now: SystemTime,
+        validity: Duration,
+    ) -> Result<Leaf, Error> {
+        self.issue_with(identity, Usage::Peer, now, validity)
+    }
+
+    /// Issues a leaf certificate for `identity` (subject CN and DNS SAN) for `usage`, from
+    /// `now` for `validity`. The leaf gets a random serial. The leaf's `not_after` is
+    /// clamped to the CA's; once `now` reaches the CA's `not_after` this returns
+    /// `Error::CaExpired`.
+    pub fn issue_with(
+        &self,
+        identity: &str,
+        usage: Usage,
         now: SystemTime,
         validity: Duration,
     ) -> Result<Leaf, Error> {
@@ -188,16 +239,25 @@ impl Ca {
         params.distinguished_name.push(DnType::CommonName, identity);
         params.is_ca = IsCa::ExplicitNoCa;
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        params.extended_key_usages = vec![
-            ExtendedKeyUsagePurpose::ServerAuth,
-            ExtendedKeyUsagePurpose::ClientAuth,
-        ];
+        params.extended_key_usages = usage.ekus();
+        // Serial choice: random 128 bits (top bits fixed so it is a positive 16-byte integer,
+        // 126 bits of entropy) instead of a persisted counter. This keeps the CA stateless, so a
+        // reloaded CA never reuses a serial; a collision needs ~2^63 certificates (birthday bound).
+        let mut raw = [0u8; 16];
+        provider()
+            .secure_random
+            .fill(&mut raw)
+            .map_err(|_| Error::Tls(rustls::Error::General("no randomness".into())))?;
+        raw[0] = (raw[0] & 0x3f) | 0x40;
+        params.serial_number = Some(SerialNumber::from_slice(&raw));
         let not_after = validity_params(&mut params, now, validity)?.min(self.not_after);
         params.not_after = not_after.into();
         let key = KeyPair::generate()?;
         let cert = params.signed_by(&key, &self.issuer)?.der().clone();
         Ok(Leaf {
             identity: identity.to_string(),
+            serial: u128::from_be_bytes(raw),
+            usage,
             cert,
             key: PrivatePkcs8KeyDer::from(key.serialize_der()),
             not_after,
@@ -216,7 +276,8 @@ impl Ca {
         if !leaf.needs_renewal(now, renew_before) {
             return Ok(None);
         }
-        self.issue(&leaf.identity, now, validity).map(Some)
+        self.issue_with(&leaf.identity, leaf.usage, now, validity)
+            .map(Some)
     }
 }
 
@@ -230,41 +291,475 @@ impl Leaf {
     fn private_key(&self) -> PrivateKeyDer<'static> {
         PrivateKeyDer::Pkcs8(self.key.clone_key())
     }
+
+    /// Serializes the leaf as PEM text: the certificate followed by its PKCS#8 key. Contains the
+    /// private key, so callers must store it with restricted access (this crate does no file I/O).
+    pub fn to_pem(&self) -> String {
+        let cert = pem::encode(&pem::Pem::new("CERTIFICATE", self.cert.as_ref().to_vec()));
+        let key = pem::encode(&pem::Pem::new(
+            "PRIVATE KEY",
+            self.key.secret_pkcs8_der().to_vec(),
+        ));
+        format!("{cert}{key}")
+    }
+
+    /// Loads a leaf written by [`Leaf::to_pem`]. Identity (CN), serial, usage and expiry are
+    /// read back from the certificate. Fails with `Error::BadPem` when the certificate or key is
+    /// missing, the certificate is a CA, or the key does not match the certificate.
+    pub fn from_pem(text: &str) -> Result<Leaf, Error> {
+        let mut cert = None;
+        let mut key = None;
+        for block in pem::parse_many(text).map_err(|_| Error::BadPem)? {
+            match block.tag() {
+                "CERTIFICATE" if cert.is_none() => {
+                    cert = Some(CertificateDer::from(block.contents().to_vec()))
+                }
+                "PRIVATE KEY" if key.is_none() => key = Some(block.contents().to_vec()),
+                _ => {}
+            }
+        }
+        let (cert, key) = cert.zip(key).ok_or(Error::BadPem)?;
+        let pair = KeyPair::try_from(key.as_slice())?;
+        let (_, parsed) = x509_parser::parse_x509_certificate(&cert).map_err(|_| Error::BadPem)?;
+        if parsed.is_ca() {
+            return Err(Error::BadPem);
+        }
+        if parsed.public_key().subject_public_key.data.as_ref() != pair.public_key_raw() {
+            return Err(Error::BadPem);
+        }
+        let identity = parsed
+            .subject()
+            .iter_common_name()
+            .next()
+            .and_then(|cn| cn.as_str().ok())
+            .ok_or(Error::BadPem)?
+            .to_string();
+        let eku = parsed
+            .extended_key_usage()
+            .ok()
+            .flatten()
+            .ok_or(Error::BadPem)?
+            .value;
+        let usage = match (eku.server_auth, eku.client_auth) {
+            (true, true) => Usage::Peer,
+            (true, false) => Usage::Server,
+            (false, true) => Usage::Client,
+            _ => return Err(Error::BadPem),
+        };
+        let serial = serial_of(&cert).map_err(|_| Error::BadPem)?;
+        let secs =
+            u64::try_from(parsed.validity().not_after.timestamp()).map_err(|_| Error::BadPem)?;
+        Ok(Leaf {
+            identity,
+            serial,
+            usage,
+            cert,
+            key: PrivatePkcs8KeyDer::from(key),
+            not_after: SystemTime::UNIX_EPOCH + Duration::from_secs(secs),
+        })
+    }
+}
+
+/// The serial number of a certificate as an integer (at most 16 significant bytes).
+fn serial_of(cert: &CertificateDer<'_>) -> Result<u128, rustls::Error> {
+    let bad = || rustls::Error::InvalidCertificate(CertificateError::BadEncoding);
+    let (_, parsed) = x509_parser::parse_x509_certificate(cert).map_err(|_| bad())?;
+    let raw = parsed.raw_serial();
+    let raw = &raw[raw.iter().take_while(|b| **b == 0).count()..];
+    if raw.len() > 16 {
+        return Err(bad());
+    }
+    Ok(raw.iter().fold(0u128, |acc, b| (acc << 8) | u128::from(*b)))
+}
+
+/// Serials of revoked leaves, each with the identity it was issued to (for operators reading the
+/// list). Serials are random 128-bit values, so a serial alone names one certificate across CAs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RevocationList {
+    entries: BTreeMap<u128, String>,
+}
+
+impl RevocationList {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Revokes `serial`. `identity` is informational and must be a single line.
+    pub fn revoke(&mut self, serial: u128, identity: &str) -> Result<(), Error> {
+        if identity.contains(['\n', '\r']) {
+            return Err(Error::BadRevocationList);
+        }
+        self.entries.insert(serial, identity.to_string());
+        Ok(())
+    }
+
+    pub fn revoke_leaf(&mut self, leaf: &Leaf) -> Result<(), Error> {
+        self.revoke(leaf.serial, &leaf.identity)
+    }
+
+    pub fn is_revoked(&self, serial: u128) -> bool {
+        self.entries.contains_key(&serial)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// One line per entry: 32 hex digits, a space, the identity. Sorted by serial.
+    pub fn to_text(&self) -> String {
+        self.entries
+            .iter()
+            .map(|(serial, id)| format!("{serial:032x} {id}\n"))
+            .collect()
+    }
+
+    /// Parses [`RevocationList::to_text`] output. Blank lines are skipped.
+    pub fn from_text(text: &str) -> Result<Self, Error> {
+        let mut list = Self::new();
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let (serial, id) = line.split_once(' ').ok_or(Error::BadRevocationList)?;
+            if serial.len() != 32 {
+                return Err(Error::BadRevocationList);
+            }
+            let serial = u128::from_str_radix(serial, 16).map_err(|_| Error::BadRevocationList)?;
+            list.revoke(serial, id)?;
+        }
+        Ok(list)
+    }
+}
+
+/// A revocation list shared between the caller and live verifiers: revoking through any clone
+/// takes effect on the next handshake without rebuilding configs.
+#[derive(Debug, Clone, Default)]
+pub struct SharedRevocations(Arc<RwLock<RevocationList>>);
+
+impl SharedRevocations {
+    pub fn new(list: RevocationList) -> Self {
+        Self(Arc::new(RwLock::new(list)))
+    }
+
+    pub fn revoke_leaf(&self, leaf: &Leaf) -> Result<(), Error> {
+        self.0
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .revoke_leaf(leaf)
+    }
+
+    /// Replaces the whole list, e.g. after reloading it from disk.
+    pub fn replace(&self, list: RevocationList) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = list;
+    }
+
+    pub fn snapshot(&self) -> RevocationList {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn is_revoked(&self, serial: u128) -> bool {
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_revoked(serial)
+    }
+
+    fn check(&self, cert: &CertificateDer<'_>) -> Result<(), rustls::Error> {
+        if self.is_revoked(serial_of(cert)?) {
+            return Err(rustls::Error::InvalidCertificate(CertificateError::Revoked));
+        }
+        Ok(())
+    }
 }
 
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(aws_lc_rs::default_provider())
 }
 
-fn roots(ca: &CertificateDer<'static>) -> Result<Arc<RootCertStore>, Error> {
-    let mut roots = RootCertStore::empty();
-    roots.add(ca.clone())?;
-    Ok(Arc::new(roots))
+fn general(e: impl ToString) -> Error {
+    Error::Tls(rustls::Error::General(e.to_string()))
 }
 
-fn client_verifier(
-    ca: &CertificateDer<'static>,
-) -> Result<Arc<dyn rustls::server::danger::ClientCertVerifier>, Error> {
-    WebPkiClientVerifier::builder_with_provider(roots(ca)?, provider())
-        .build()
-        .map_err(|e| Error::Tls(rustls::Error::General(e.to_string())))
+/// Holds the current leaf behind interior mutability, so [`LeafResolver::swap`] installs a
+/// renewed leaf into live server and client configs without rebuilding them or dropping the
+/// listener. In-flight handshakes keep the leaf they started with.
+pub struct LeafResolver {
+    current: RwLock<Arc<CertifiedKey>>,
+}
+
+impl fmt::Debug for LeafResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LeafResolver")
+    }
+}
+
+impl LeafResolver {
+    pub fn new(leaf: &Leaf) -> Result<Arc<LeafResolver>, Error> {
+        Ok(Arc::new(LeafResolver {
+            current: RwLock::new(certified(leaf)?),
+        }))
+    }
+
+    /// Makes `leaf` the certificate presented from the next handshake on.
+    pub fn swap(&self, leaf: &Leaf) -> Result<(), Error> {
+        let next = certified(leaf)?;
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = next;
+        Ok(())
+    }
+
+    fn get(&self) -> Arc<CertifiedKey> {
+        self.current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+fn certified(leaf: &Leaf) -> Result<Arc<CertifiedKey>, Error> {
+    let key = provider()
+        .key_provider
+        .load_private_key(leaf.private_key())?;
+    Ok(Arc::new(CertifiedKey::new(vec![leaf.cert.clone()], key)))
+}
+
+impl ResolvesServerCert for LeafResolver {
+    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(self.get())
+    }
+}
+
+impl ResolvesClientCert for LeafResolver {
+    fn resolve(&self, _: &[&[u8]], _: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
+        Some(self.get())
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
+/// What a peer trusts: one or more CA certificates (several during a CA rotation window) and a
+/// shared revocation list. Verification here and in the rustls configs it builds use the same
+/// rules: chain to any anchor, extended key usage matching the direction, not expired, not
+/// revoked.
+#[derive(Debug, Clone)]
+pub struct Trust {
+    roots: Arc<RootCertStore>,
+    revoked: SharedRevocations,
+}
+
+impl Trust {
+    /// Trusts exactly `anchors`. For a rotation, pass old and new CA certificates for the
+    /// overlap window and only the new one afterwards.
+    pub fn new(anchors: &[CertificateDer<'static>]) -> Result<Trust, Error> {
+        if anchors.is_empty() {
+            return Err(general("empty trust bundle"));
+        }
+        let mut roots = RootCertStore::empty();
+        for anchor in anchors {
+            roots.add(anchor.clone())?;
+        }
+        Ok(Trust {
+            roots: Arc::new(roots),
+            revoked: SharedRevocations::default(),
+        })
+    }
+
+    /// Uses `revoked` (shared with the caller) as this trust's revocation list.
+    pub fn with_revocations(mut self, revoked: SharedRevocations) -> Trust {
+        self.revoked = revoked;
+        self
+    }
+
+    pub fn revocations(&self) -> &SharedRevocations {
+        &self.revoked
+    }
+
+    fn client_verifier(&self) -> Result<Arc<RevokingClientVerifier>, Error> {
+        let inner = WebPkiClientVerifier::builder_with_provider(self.roots.clone(), provider())
+            .build()
+            .map_err(general)?;
+        Ok(Arc::new(RevokingClientVerifier {
+            inner,
+            revoked: self.revoked.clone(),
+        }))
+    }
+
+    fn server_verifier(&self) -> Result<Arc<RevokingServerVerifier>, Error> {
+        let inner = WebPkiServerVerifier::builder_with_provider(self.roots.clone(), provider())
+            .build()
+            .map_err(general)?;
+        Ok(Arc::new(RevokingServerVerifier {
+            inner,
+            revoked: self.revoked.clone(),
+        }))
+    }
+
+    /// Checks that `cert` chains to a trusted CA, is valid at `now` for client authentication
+    /// and is not revoked.
+    pub fn verify_client(&self, cert: &CertificateDer<'_>, now: SystemTime) -> Result<(), Error> {
+        self.client_verifier()?
+            .verify_client_cert(cert, &[], unix(now))?;
+        Ok(())
+    }
+
+    /// Checks that `cert` chains to a trusted CA, is valid at `now`, names `identity`, allows
+    /// server authentication and is not revoked.
+    pub fn verify_server(
+        &self,
+        cert: &CertificateDer<'_>,
+        identity: &str,
+        now: SystemTime,
+    ) -> Result<(), Error> {
+        let name = ServerName::try_from(identity.to_string()).map_err(general)?;
+        self.server_verifier()?
+            .verify_server_cert(cert, &[], &name, &[], unix(now))?;
+        Ok(())
+    }
+
+    /// Server config that presents the resolver's current leaf and requires a client
+    /// certificate that passes [`Trust::verify_client`].
+    pub fn server_config(&self, leaf: &Arc<LeafResolver>) -> Result<ServerConfig, Error> {
+        let mut config = ServerConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()?
+            .with_client_cert_verifier(self.client_verifier()?)
+            .with_cert_resolver(leaf.clone());
+        // Session resumption skips certificate verification, so a resumed session would outlive
+        // a revocation, a CA rotation and the leaf's expiry. Every connection is verified in full.
+        config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        config.send_tls13_tickets = 0;
+        Ok(config)
+    }
+
+    /// Client config that trusts only this bundle (minus revoked leaves) and presents the
+    /// resolver's current leaf as its client certificate.
+    pub fn client_config(&self, leaf: &Arc<LeafResolver>) -> Result<ClientConfig, Error> {
+        let mut config = ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()?
+            .dangerous()
+            .with_custom_certificate_verifier(self.server_verifier()?)
+            .with_client_cert_resolver(leaf.clone());
+        // See `server_config`: no resumption, so every connection re-verifies the server.
+        config.resumption = rustls::client::Resumption::disabled();
+        Ok(config)
+    }
+}
+
+#[derive(Debug)]
+struct RevokingClientVerifier {
+    inner: Arc<dyn ClientCertVerifier>,
+    revoked: SharedRevocations,
+}
+
+impl ClientCertVerifier for RevokingClientVerifier {
+    fn offer_client_auth(&self) -> bool {
+        self.inner.offer_client_auth()
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.inner.client_auth_mandatory()
+    }
+
+    fn root_hint_subjects(&self) -> &[RootHint] {
+        self.inner.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        let ok = self
+            .inner
+            .verify_client_cert(end_entity, intermediates, now)?;
+        self.revoked.check(end_entity)?;
+        Ok(ok)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+#[derive(Debug)]
+struct RevokingServerVerifier {
+    inner: Arc<WebPkiServerVerifier>,
+    revoked: SharedRevocations,
+}
+
+impl ServerCertVerifier for RevokingServerVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let ok = self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )?;
+        self.revoked.check(end_entity)?;
+        Ok(ok)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
 }
 
 /// Server config that presents `leaf` and requires a client certificate signed by `ca`.
-// shortcut: a rotated leaf needs a rebuilt config (no hot-swapping resolver), upgrade when long-lived listeners rotate certs.
+/// The leaf is fixed; use [`Trust::server_config`] with a [`LeafResolver`] to hot-swap renewed
+/// leaves into a live listener.
 pub fn server_config(ca: &CertificateDer<'static>, leaf: &Leaf) -> Result<ServerConfig, Error> {
-    Ok(ServerConfig::builder_with_provider(provider())
-        .with_safe_default_protocol_versions()?
-        .with_client_cert_verifier(client_verifier(ca)?)
-        .with_single_cert(vec![leaf.cert.clone()], leaf.private_key())?)
+    Trust::new(std::slice::from_ref(ca))?.server_config(&LeafResolver::new(leaf)?)
 }
 
 /// Client config that trusts only `ca` and presents `leaf` as its client certificate.
 pub fn client_config(ca: &CertificateDer<'static>, leaf: &Leaf) -> Result<ClientConfig, Error> {
-    Ok(ClientConfig::builder_with_provider(provider())
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots(ca)?)
-        .with_client_auth_cert(vec![leaf.cert.clone()], leaf.private_key())?)
+    Trust::new(std::slice::from_ref(ca))?.client_config(&LeafResolver::new(leaf)?)
 }
 
 /// Checks that `cert` chains to `ca` and is valid at `now` for client authentication.
@@ -273,8 +768,7 @@ pub fn verify_client(
     cert: &CertificateDer<'_>,
     now: SystemTime,
 ) -> Result<(), Error> {
-    client_verifier(ca)?.verify_client_cert(cert, &[], unix(now))?;
-    Ok(())
+    Trust::new(std::slice::from_ref(ca))?.verify_client(cert, now)
 }
 
 /// Checks that `cert` chains to `ca`, is valid at `now` and names `identity`, for server
@@ -285,13 +779,7 @@ pub fn verify_server(
     identity: &str,
     now: SystemTime,
 ) -> Result<(), Error> {
-    let verifier = WebPkiServerVerifier::builder_with_provider(roots(ca)?, provider())
-        .build()
-        .map_err(|e| Error::Tls(rustls::Error::General(e.to_string())))?;
-    let name = ServerName::try_from(identity.to_string())
-        .map_err(|e| Error::Tls(rustls::Error::General(e.to_string())))?;
-    verifier.verify_server_cert(cert, &[], &name, &[], unix(now))?;
-    Ok(())
+    Trust::new(std::slice::from_ref(ca))?.verify_server(cert, identity, now)
 }
 
 fn unix(now: SystemTime) -> UnixTime {
@@ -442,7 +930,10 @@ mod tests {
     }
 
     /// Runs an in-memory TLS handshake; returns the first error from either side.
-    fn handshake(client: ClientConfig, server: ServerConfig) -> Result<(), rustls::Error> {
+    fn handshake(
+        client: ClientConfig,
+        server: ServerConfig,
+    ) -> Result<(ClientConnection, ServerConnection), rustls::Error> {
         let mut c = ClientConnection::new(Arc::new(client), "node-1".try_into().unwrap())?;
         let mut s = ServerConnection::new(Arc::new(server))?;
         for _ in 0..20 {
@@ -459,7 +950,7 @@ mod tests {
             c.read_tls(&mut buf.as_slice()).unwrap();
             c.process_new_packets()?;
             if !c.is_handshaking() && !s.is_handshaking() && !c.wants_write() {
-                return Ok(());
+                return Ok((c, s));
             }
         }
         panic!("handshake did not finish");
@@ -517,7 +1008,216 @@ mod tests {
         assert!(matches!(Ca::from_pem(&leaf_pem), Err(Error::BadPem)));
     }
 
+    fn is_revoked_err(r: Result<(), Error>) -> bool {
+        matches!(
+            r,
+            Err(Error::Tls(rustls::Error::InvalidCertificate(
+                CertificateError::Revoked
+            )))
+        )
+    }
+
+    #[test]
+    fn usage_is_enforced_in_both_directions() {
+        let ca = Ca::generate("fleetr-ca", t0(), DAY).unwrap();
+        let client_only = ca.issue_with("node-1", Usage::Client, t0(), HOUR).unwrap();
+        let server_only = ca.issue_with("node-1", Usage::Server, t0(), HOUR).unwrap();
+        let peer = ca.issue("node-1", t0(), HOUR).unwrap();
+        assert_eq!(peer.usage, Usage::Peer);
+
+        verify_client(ca.cert(), &client_only.cert, t0()).unwrap();
+        verify_server(ca.cert(), &server_only.cert, "node-1", t0()).unwrap();
+        // A client-only leaf cannot act as a server, a server-only leaf cannot act as a client.
+        assert!(matches!(
+            verify_server(ca.cert(), &client_only.cert, "node-1", t0()),
+            Err(Error::Tls(rustls::Error::InvalidCertificate(_)))
+        ));
+        assert!(matches!(
+            verify_client(ca.cert(), &server_only.cert, t0()),
+            Err(Error::Tls(rustls::Error::InvalidCertificate(_)))
+        ));
+        // Peer does both.
+        verify_client(ca.cert(), &peer.cert, t0()).unwrap();
+        verify_server(ca.cert(), &peer.cert, "node-1", t0()).unwrap();
+        // Renewal keeps the usage.
+        let renewed = ca.renew(&client_only, t0() + HOUR, HOUR, HOUR).unwrap();
+        assert_eq!(renewed.unwrap().usage, Usage::Client);
+    }
+
+    #[test]
+    fn serials_are_unique_and_match_the_certificate() {
+        let ca = Ca::generate("fleetr-ca", t0(), DAY).unwrap();
+        let a = ca.issue("node-1", t0(), HOUR).unwrap();
+        let b = ca.issue("node-1", t0(), HOUR).unwrap();
+        assert_ne!(a.serial, b.serial);
+        assert_eq!(serial_of(&a.cert).unwrap(), a.serial);
+        assert_eq!(serial_of(&b.cert).unwrap(), b.serial);
+        assert_ne!(a.serial, 0);
+    }
+
+    #[test]
+    fn revoked_leaf_fails_verification_before_expiry() {
+        let ca = Ca::generate("fleetr-ca", t0(), DAY).unwrap();
+        let bad = ca.issue("node-1", t0(), HOUR).unwrap();
+        let good = ca.issue("node-2", t0(), HOUR).unwrap();
+        let revoked = SharedRevocations::default();
+        let trust = Trust::new(&[ca.cert().clone()])
+            .unwrap()
+            .with_revocations(revoked.clone());
+        trust.verify_client(&bad.cert, t0()).unwrap();
+        trust.verify_server(&bad.cert, "node-1", t0()).unwrap();
+
+        revoked.revoke_leaf(&bad).unwrap();
+        // Still inside its validity, yet rejected in both directions; other leaves unaffected.
+        assert!(is_revoked_err(trust.verify_client(&bad.cert, t0())));
+        assert!(is_revoked_err(trust.verify_server(
+            &bad.cert,
+            "node-1",
+            t0()
+        )));
+        trust.verify_client(&good.cert, t0()).unwrap();
+        // The legacy free functions have no list and still accept it.
+        verify_client(ca.cert(), &bad.cert, t0()).unwrap();
+    }
+
+    #[test]
+    fn revocation_list_round_trips_and_rejects_garbage() {
+        let ca = Ca::generate("fleetr-ca", t0(), DAY).unwrap();
+        let a = ca.issue("node-1", t0(), HOUR).unwrap();
+        let b = ca.issue("node with space", t0(), HOUR).unwrap();
+        let mut list = RevocationList::new();
+        list.revoke_leaf(&a).unwrap();
+        list.revoke_leaf(&b).unwrap();
+        let back = RevocationList::from_text(&list.to_text()).unwrap();
+        assert_eq!(back, list);
+        assert!(back.is_revoked(a.serial) && back.is_revoked(b.serial));
+        assert!(!back.is_revoked(a.serial ^ 1));
+        assert!(list.revoke(1, "two\nlines").is_err());
+        for bad in ["zz node", "00ff node", "nospace", &format!("{:032x}", 5u8)] {
+            assert!(matches!(
+                RevocationList::from_text(bad),
+                Err(Error::BadRevocationList)
+            ));
+        }
+        assert!(RevocationList::from_text("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn two_cas_verify_during_rotation_and_old_fails_after() {
+        let old = Ca::generate("old", t0(), DAY).unwrap();
+        let new = Ca::generate("new", t0(), DAY).unwrap();
+        let from_old = old.issue("node-1", t0(), HOUR).unwrap();
+        let from_new = new.issue("node-1", t0(), HOUR).unwrap();
+
+        let window = Trust::new(&[old.cert().clone(), new.cert().clone()]).unwrap();
+        for leaf in [&from_old, &from_new] {
+            window.verify_client(&leaf.cert, t0()).unwrap();
+            window.verify_server(&leaf.cert, "node-1", t0()).unwrap();
+        }
+        let after = Trust::new(&[new.cert().clone()]).unwrap();
+        after.verify_client(&from_new.cert, t0()).unwrap();
+        assert!(matches!(
+            after.verify_client(&from_old.cert, t0()),
+            Err(Error::Tls(rustls::Error::InvalidCertificate(_)))
+        ));
+        assert!(after.verify_server(&from_old.cert, "node-1", t0()).is_err());
+        assert!(Trust::new(&[]).is_err());
+    }
+
+    #[test]
+    fn leaf_pem_round_trips() {
+        let ca = Ca::generate("fleetr-ca", t0(), DAY).unwrap();
+        for usage in [Usage::Server, Usage::Client, Usage::Peer] {
+            let leaf = ca.issue_with("node-1", usage, t0(), HOUR).unwrap();
+            let back = Leaf::from_pem(&leaf.to_pem()).unwrap();
+            assert_eq!(back.identity, "node-1");
+            assert_eq!(back.serial, leaf.serial);
+            assert_eq!(back.usage, usage);
+            assert_eq!(back.cert, leaf.cert);
+            assert_eq!(back.not_after, leaf.not_after);
+            assert_eq!(back.key.secret_pkcs8_der(), leaf.key.secret_pkcs8_der());
+        }
+        // Rejections: empty, cert only, CA material, mismatched key.
+        let leaf = ca.issue("node-1", t0(), HOUR).unwrap();
+        let other = ca.issue("node-2", t0(), HOUR).unwrap();
+        assert!(matches!(Leaf::from_pem(""), Err(Error::BadPem)));
+        let text = leaf.to_pem();
+        let cert_only = &text[..text.find("-----BEGIN PRIVATE KEY").unwrap()];
+        assert!(matches!(Leaf::from_pem(cert_only), Err(Error::BadPem)));
+        assert!(matches!(Leaf::from_pem(&ca.to_pem()), Err(Error::BadPem)));
+        let other_text = other.to_pem();
+        let mixed = format!(
+            "{cert_only}{}",
+            &other_text[other_text.find("-----BEGIN PRIVATE KEY").unwrap()..]
+        );
+        assert!(matches!(Leaf::from_pem(&mixed), Err(Error::BadPem)));
+    }
+
     // Handshakes check expiry against the real clock, so these certs are issued at the real now.
+    #[test]
+    fn handshake_rejects_a_revoked_peer_in_both_directions() {
+        let now = SystemTime::now();
+        let ca = Ca::generate("fleetr-ca", now, DAY).unwrap();
+        let server = ca.issue("node-1", now, HOUR).unwrap();
+        let client = ca.issue("node-2", now, HOUR).unwrap();
+        let revoked = SharedRevocations::default();
+        let trust = Trust::new(&[ca.cert().clone()])
+            .unwrap()
+            .with_revocations(revoked.clone());
+        let srv = LeafResolver::new(&server).unwrap();
+        let cli = LeafResolver::new(&client).unwrap();
+        // Same configs throughout: revoking takes effect live, without a rebuild.
+        let server_cfg = trust.server_config(&srv).unwrap();
+        let client_cfg = trust.client_config(&cli).unwrap();
+        handshake(client_cfg.clone(), server_cfg.clone()).unwrap();
+
+        revoked.revoke_leaf(&client).unwrap();
+        assert!(handshake(client_cfg.clone(), server_cfg.clone()).is_err());
+
+        revoked.replace(RevocationList::new());
+        handshake(client_cfg.clone(), server_cfg.clone()).unwrap();
+        revoked.revoke_leaf(&server).unwrap();
+        assert!(handshake(client_cfg, server_cfg).is_err());
+    }
+
+    #[test]
+    fn renewed_leaf_is_presented_by_live_configs() {
+        let now = SystemTime::now();
+        let ca = Ca::generate("fleetr-ca", now, DAY).unwrap();
+        let server = ca.issue("node-1", now, HOUR).unwrap();
+        let client = ca.issue("node-2", now, HOUR).unwrap();
+        let trust = Trust::new(&[ca.cert().clone()]).unwrap();
+        let srv = LeafResolver::new(&server).unwrap();
+        let cli = LeafResolver::new(&client).unwrap();
+        let server_cfg = trust.server_config(&srv).unwrap();
+        let client_cfg = trust.client_config(&cli).unwrap();
+
+        let (c, s) = handshake(client_cfg.clone(), server_cfg.clone()).unwrap();
+        assert_eq!(c.peer_certificates().unwrap()[0], server.cert);
+        assert_eq!(s.peer_certificates().unwrap()[0], client.cert);
+
+        let server2 = ca.renew(&server, now, HOUR, 2 * HOUR).unwrap().unwrap();
+        let client2 = ca.renew(&client, now, HOUR, 2 * HOUR).unwrap().unwrap();
+        srv.swap(&server2).unwrap();
+        cli.swap(&client2).unwrap();
+        let (c, s) = handshake(client_cfg, server_cfg).unwrap();
+        assert_eq!(c.peer_certificates().unwrap()[0], server2.cert);
+        assert_eq!(s.peer_certificates().unwrap()[0], client2.cert);
+    }
+
+    #[test]
+    fn handshake_rejects_a_client_only_leaf_as_server() {
+        let now = SystemTime::now();
+        let ca = Ca::generate("fleetr-ca", now, DAY).unwrap();
+        let wrong = ca.issue_with("node-1", Usage::Client, now, HOUR).unwrap();
+        let client = ca.issue("node-2", now, HOUR).unwrap();
+        assert!(handshake(
+            client_config(ca.cert(), &client).unwrap(),
+            server_config(ca.cert(), &wrong).unwrap()
+        )
+        .is_err());
+    }
+
     #[test]
     fn mutual_tls_handshake() {
         let now = SystemTime::now();
@@ -540,7 +1240,11 @@ mod tests {
         let anon = ClientConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()
             .unwrap()
-            .with_root_certificates(roots(ca.cert()).unwrap())
+            .with_root_certificates({
+                let mut r = RootCertStore::empty();
+                r.add(ca.cert().clone()).unwrap();
+                r
+            })
             .with_no_client_auth();
         assert!(handshake(anon, server_config(ca.cert(), &server).unwrap()).is_err());
     }
