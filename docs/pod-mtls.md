@@ -1,0 +1,192 @@
+# Pod-to-Pod mTLS: design and first slice
+
+Status: design plus the crate-side primitives described under "Implemented in this
+crate". Nothing here enables Pod traffic yet: Pod networking, Service identity and
+agent injection do not exist, and until they do no Pod leaf may be issued for real
+traffic (see "Precondition"). This document is the deliverable of
+fleetr-project/fleetr-pki#7; the remaining work is listed under "Child issues" for the
+planner to file.
+
+## Identity
+
+A Pod leaf names one Pod incarnation, not just a Pod name:
+
+```text
+pod.<name>.r<create_revision>     e.g. pod.web-0.r42
+```
+
+- `<name>` is the Pod's `metadata.name`, a DNS label (1-63 chars of `[a-z0-9-]`,
+  alphanumeric at both ends — the rule fleetr-api already enforces).
+- `<create_revision>` is `ObjectMeta.create_revision`: the store revision at which
+  this incarnation was created. It is server-owned, and a delete followed by a
+  re-create under the same name yields a larger value, so a leaf minted for the old
+  incarnation never verifies as the new Pod. The `r` prefix keeps the last label
+  non-numeric, which a TLS server name requires (a bare numeric last label is
+  rejected as an invalid DNS name; measured against rustls when this was written).
+- There is no namespace component because fleetr resources have no namespace today.
+  If namespaces are added, the form gains a label and old leaves stop parsing. That
+  is the safe direction: a format change must not silently re-interpret old leaves.
+- The identity string is the leaf's subject CN and its single DNS SAN, so it can be
+  used directly as the TLS server name when dialing that Pod incarnation, and a peer
+  maps a verified identity back to the Pod by parsing it — no lookup table. The
+  subject also carries organizational unit `fleetr-pod`, the usage marker the
+  verifiers in this crate check (see "Usage separation").
+- Parsing is strict: exactly the canonical form. Extra labels, a leading zero, a
+  sign, revision 0 ("not stored yet") and non-DNS-label names are all rejected, so
+  two different strings never name the same incarnation.
+- Service identity is reserved but not implemented: `svc.<name>` for the future
+  Service resource. A Service name is stable across Pod incarnations, so it cannot
+  carry a create revision; how a Service leaf is issued (to which Pods, with what
+  lifetime) is decided in the Service child issue below. Meanwhile `Ca::issue_with`
+  refuses both the `pod.` and `svc.` prefixes for non-Pod usages, so no node, agent
+  or admin leaf can squat either namespace.
+
+Hypothesis: a CN longer than the X.520 upper bound of 64 chars (a 63-char Pod name
+plus the prefix and revision) is accepted by rcgen and x509-parser — verified by
+issuing and reloading such a leaf while writing this — but a stricter third-party
+verifier might reject it. The SAN is the authoritative name for TLS; the CN mirrors
+it for operators. Verify against any non-rustls peer before relying on long names.
+
+## Lifetime and renewal
+
+- Pod leaves are short-lived: validity is the smaller of one hour and the CA's
+  remaining validity (the clamp `Ca::issue_with` already applies). A Pod's total
+  lifetime is not known at issuance, so validity is never tied to it directly;
+  instead the agent renews at two thirds of the leaf's life (`Leaf::needs_renewal`
+  with `renew_before = validity / 3`) for as long as the Pod incarnation exists and
+  is bound to that node. Renewal mints a fresh serial for the same identity.
+- A leaf therefore outlives its Pod by at most the remaining validity if revocation
+  (below) is missed, and by nothing once renewal stops and the leaf expires. Short
+  validity is the bound that makes revocation best-effort acceptable.
+- Clock skew is handled by the existing 60-second backdating of `not_before`.
+
+## Issuance path
+
+The CA key must not land on every node, and a Pod's private key must not leave the
+node it runs on. The target flow is therefore CSR-based:
+
+1. The agent generates the key pair on the node when the Pod is bound there.
+2. The agent sends a CSR to the API server over its existing mutually authenticated
+   agent connection, naming the Pod and its create revision.
+3. The API server authorizes: the agent identity must be the node the Pod is bound
+   to (`spec.nodeName`), the Pod must exist at exactly that create revision, and
+   Pod mTLS must be enabled for the cluster (see "Precondition"). Only then does it
+   sign, stamping CN, SAN, OU and extended key usages itself and ignoring whatever
+   identity the CSR requested.
+4. The signed leaf returns to the agent; the private key never left the node, and
+   nothing secret is stored in an API object.
+
+`Ca::issue_pod` in this crate generates the key at the CA and returns it with the
+leaf. That is the interim primitive the tests exercise, not the target flow: it may
+only be used by a caller that already holds the CA key and delivers the leaf key to
+the bound agent over the authenticated agent channel without persisting it. The
+CSR-signing primitive is a child issue below; `issue_pod` stays for tests and for
+the server-side interim path.
+
+## Delivery into the Pod
+
+- The leaf and key are delivered as files on a tmpfs-backed mount that only the
+  Pod's containers can read (mode 0400), refreshed by atomic rename so a reader
+  never sees a half-written pair. Rotation is then a file swap; a workload that
+  watches the files (or is restarted by the agent on renewal failure) picks up the
+  new leaf before the old one expires.
+- Environment variables are rejected: they leak through `/proc/<pid>/environ` to
+  anything that can read the process, they cannot be rotated without restarting
+  the container, and they end up in crash dumps and debug output.
+- The key is never written to a persistent volume, never placed in an API object,
+  and is deleted with the Pod's runtime state.
+
+## Revocation
+
+- On Pod deletion, the API server revokes the leaf serials it issued for that
+  incarnation. On reschedule to another node, the old node's serial is revoked and
+  the new node gets a fresh key pair and serial for the same identity (same Pod
+  object, same create revision). On re-create, the identity itself changes, so the
+  old leaf fails identity checks even before revocation arrives.
+- Revocation lists reach verifiers through the existing `SharedRevocations`
+  mechanism, which takes effect on the next handshake without rebuilding configs.
+  Distributing the list to agents and Pods is a child issue; until it exists, the
+  one-hour validity is the revocation bound, which is why validity stays short.
+- Session resumption stays disabled in the configs this crate builds, so a revoked
+  or expired leaf cannot be extended by resuming an old session.
+
+## Usage separation
+
+A Pod leaf must not be usable as a node, agent or admin leaf, and vice versa. The
+extended key usages cannot express this (a Pod both dials and accepts, like a peer),
+so separation is enforced by identity namespace plus the OU marker, in the
+verifiers of this crate:
+
+- `Trust::verify_client` and `Trust::verify_server` — and the rustls configs built
+  from them, which node/API/agent endpoints use — reject any leaf carrying the
+  `fleetr-pod` marker, even when the caller asks for its exact identity string.
+- `Trust::verify_pod_client` and `Trust::verify_pod_server` require a well-formed
+  Pod leaf: marker present, CN and single DNS SAN agreeing, identity parsing
+  strictly. A node/agent/admin leaf is rejected even though it chains to the same
+  CA. `verify_pod_server` additionally pins the exact incarnation.
+- At issuance, `Usage::Pod` requires a parseable Pod identity and stamps the
+  marker; other usages refuse the reserved prefixes. Reloading a leaf from PEM
+  keeps `Usage::Pod` instead of collapsing it to `Usage::Peer` (same EKUs), and
+  renewal keeps the usage.
+
+Limit, stated plainly: a generic TLS stack that does not use this crate's
+verifiers sees only the EKUs and would accept a Pod leaf as a peer leaf. Every
+fleetr endpoint must therefore verify through `Trust`; an endpoint that builds its
+own webpki verifier silently drops the separation. The child issue for Pod TLS
+configs exists to make the right thing the easy thing.
+
+Authorization between Pods (which Pod may talk to which) is not decided here; a
+verified Pod identity is the input such a policy would consume, and it is out of
+scope for this epic.
+
+## Precondition: no networking, no leaves
+
+Pod mTLS is meaningful only once Pod networking and Service identity exist
+(fleetr-project/fleetr-runtime#14). Until then:
+
+- No Pod leaf is issued for real traffic, and no code path falls back to plaintext
+  Pod-to-Pod traffic "because mTLS is not ready". Absent networking is an explicit
+  precondition failure, not a silent downgrade.
+- The primitives in this crate are exercised by tests only. Enabling issuance is
+  part of the agent-injection child issue, gated on the networking work.
+
+## Implemented in this crate
+
+- `PodIdentity`: typed name + create revision, strict parse/format round-trip.
+- `Usage::Pod` and `Ca::issue_pod`, with the reserved-namespace issuance guards.
+- `pod_identity_of`: extracts the identity from a presented certificate, checking
+  marker, CN and SAN agreement (shape only, no chain check).
+- `Trust::verify_pod_client` / `Trust::verify_pod_server`: chain, EKU, expiry,
+  revocation and usage separation, returning/pinning the incarnation.
+- Pod-leaf rejection in the existing client/server verifiers and rustls configs.
+- PEM reload and renewal preserve the Pod usage.
+
+## Child issues
+
+Proposed, in sequence. Each is independently executable once its dependencies
+close; cross-repo children are listed for the planner to file in their repos.
+
+1. **CSR signing primitive for Pod leaves** — fleetr-pki. Verify a CSR's signature,
+   ignore its requested identity, stamp CN/SAN/OU/EKU from an authorized
+   `PodIdentity`, return only the leaf certificate. Depends on: this issue.
+2. **Pod TLS configs** — fleetr-pki. `Trust::pod_server_config` /
+   `pod_client_config` built on the Pod verifiers, with a resolver that refuses to
+   present a non-Pod leaf, so Pod endpoints cannot accidentally use the node
+   configs. Depends on: this issue.
+3. **API issuance endpoint and authorization** — fleetr-api (companion in fleetr).
+   Accept a Pod CSR from an agent, check node binding and create revision, sign via
+   child 1, record issued serials per incarnation for revocation. Depends on:
+   child 1.
+4. **Agent key generation, delivery and renewal** — fleetr-agent (companion in
+   fleetr). Generate the key on the node, request the leaf via child 3, mount it
+   tmpfs 0400 into the Pod, renew at two thirds of validity, delete on Pod
+   removal. Gated on Pod networking existing. Depends on: children 2, 3 and
+   fleetr-project/fleetr-runtime#14.
+5. **Revocation distribution to agents and Pods** — fleetr (integration), with
+   fleetr-pki/fleetr-agent companions as needed. Push `SharedRevocations` updates
+   on Pod deletion/reschedule so revocation lands before leaf expiry. Depends on:
+   children 3, 4.
+6. **Service identity** — fleetr-pki design plus fleetr-api/fleetr-ctrl
+   companions. Decide `svc.<name>` issuance (which Pods may hold it, lifetime,
+   rotation on endpoint change) once the Service resource exists. Depends on: the
+   Service resource from fleetr-project/fleetr-runtime#14.
