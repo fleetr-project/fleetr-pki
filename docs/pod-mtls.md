@@ -119,15 +119,19 @@ verifiers of this crate:
 
 - `Trust::verify_client` and `Trust::verify_server` — and the rustls configs built
   from them, which node/API/agent endpoints use — reject any leaf carrying the
-  `fleetr-pod` marker, even when the caller asks for its exact identity string.
+  `fleetr-pod` marker, even when the caller asks for its exact identity string, and
+  any leaf whose CN or a DNS SAN is in the reserved `pod.`/`svc.` namespaces even
+  without the marker. That second half matters once the CSR-signing child issue
+  adds another issuance path sharing the CA key: a stamping bug there must not
+  produce a Pod-identity leaf that node/API endpoints accept.
 - `Trust::verify_pod_client` and `Trust::verify_pod_server` require a well-formed
   Pod leaf: marker present, CN and single DNS SAN agreeing, identity parsing
   strictly. A node/agent/admin leaf is rejected even though it chains to the same
   CA. `verify_pod_server` additionally pins the exact incarnation.
 - At issuance, `Usage::Pod` requires a parseable Pod identity and stamps the
   marker; other usages refuse the reserved prefixes. Reloading a leaf from PEM
-  keeps `Usage::Pod` instead of collapsing it to `Usage::Peer` (same EKUs), and
-  renewal keeps the usage.
+  keeps `Usage::Pod` instead of collapsing it to `Usage::Peer` (same EKUs), refuses
+  a marker-less reserved-identity leaf outright, and renewal keeps the usage.
 
 Limit, stated plainly: a generic TLS stack that does not use this crate's
 verifiers sees only the EKUs and would accept a Pod leaf as a peer leaf. Every

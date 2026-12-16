@@ -255,6 +255,44 @@ fn is_pod_leaf(cert: &CertificateDer<'_>) -> bool {
     found
 }
 
+/// True when `identity` is in a reserved namespace: `pod.` for Pod incarnations and
+/// `svc.` for the future Service identity. DNS names are case-insensitive, so the
+/// prefix check is too.
+fn is_reserved_identity(identity: &str) -> bool {
+    identity
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("pod."))
+        || identity
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("svc."))
+}
+
+/// True when the certificate's CN or any DNS SAN is in a reserved namespace. The
+/// non-Pod verifiers reject such leaves even without the Pod usage marker: another
+/// issuance path sharing the CA key (the CSR-signing child issue) must not be able to
+/// mint a Pod- or Service-looking leaf that node/agent/admin endpoints accept by
+/// forgetting the marker. An unparseable certificate counts as reserved (fail closed).
+fn has_reserved_identity(cert: &CertificateDer<'_>) -> bool {
+    let Ok((_, parsed)) = x509_parser::parse_x509_certificate(cert) else {
+        return true;
+    };
+    if parsed
+        .subject()
+        .iter_common_name()
+        .any(|cn| cn.as_str().is_ok_and(is_reserved_identity))
+    {
+        return true;
+    }
+    match parsed.subject_alternative_name() {
+        Ok(Some(san)) => san.value.general_names.iter().any(|name| {
+            matches!(name, x509_parser::extensions::GeneralName::DNSName(name) if is_reserved_identity(name))
+        }),
+        // A SAN extension that does not parse must not slip a reserved name past.
+        Err(_) => true,
+        Ok(None) => false,
+    }
+}
+
 /// A leaf certificate for one identity, with its private key.
 #[derive(Debug)]
 pub struct Leaf {
@@ -388,8 +426,9 @@ impl Ca {
     /// The `pod.` and `svc.` identity namespaces are reserved (`svc.` for the future
     /// Service identity in `docs/pod-mtls.md`, so nothing can squat it meanwhile): [`Usage::Pod`] requires an identity
     /// that parses as a [`PodIdentity`] and stamps the Pod usage marker into the subject,
-    /// and every other usage refuses a `pod.` identity, so this crate cannot mint a
-    /// Pod-looking node/agent/admin leaf or a marker-less Pod leaf.
+    /// and every other usage refuses a `pod.` or `svc.` identity, so this crate cannot mint a
+    /// Pod-looking node/agent/admin leaf or a marker-less Pod leaf. The verifiers enforce
+    /// the same reservation on presented leaves, marker or not.
     pub fn issue_with(
         &self,
         identity: &str,
@@ -404,9 +443,7 @@ impl Ca {
             Usage::Pod => {
                 identity.parse::<PodIdentity>()?;
             }
-            _ if identity.starts_with("pod.") || identity.starts_with("svc.") => {
-                return Err(Error::BadPodIdentity)
-            }
+            _ if is_reserved_identity(identity) => return Err(Error::BadPodIdentity),
             _ => {}
         }
         let mut params = CertificateParams::new(vec![identity.to_string()])?;
@@ -520,6 +557,13 @@ impl Leaf {
             .flatten()
             .ok_or(Error::BadPem)?
             .value;
+        // A reserved-namespace identity (or the Pod marker) reloads only as a
+        // well-formed Pod leaf; a marker-less `pod.`/`svc.` leaf minted by another
+        // issuance path must not come back as `Usage::Peer`/`Server`/`Client`.
+        let pod_shaped = eku.server_auth && eku.client_auth && is_pod_leaf(&cert);
+        if (has_reserved_identity(&cert) || is_pod_leaf(&cert)) && !pod_shaped {
+            return Err(Error::BadPem);
+        }
         let usage = match (eku.server_auth, eku.client_auth) {
             (true, true) if is_pod_leaf(&cert) => {
                 // A marked Pod leaf must also carry a well-formed Pod identity,
@@ -880,7 +924,9 @@ struct RevokingClientVerifier {
 }
 
 /// Usage separation, checked after chain/EKU/expiry: a Pod endpoint accepts only
-/// well-formed Pod leaves, every other endpoint rejects Pod leaves outright.
+/// well-formed Pod leaves, every other endpoint rejects Pod leaves outright — by the
+/// usage marker and by the reserved `pod.`/`svc.` identity namespaces, so a
+/// marker-less reserved-identity leaf from another issuance path is refused too.
 fn check_pod_usage(cert: &CertificateDer<'_>, pod: bool) -> Result<(), rustls::Error> {
     let bad = || {
         rustls::Error::InvalidCertificate(CertificateError::Other(rustls::OtherError(Arc::new(
@@ -892,7 +938,7 @@ fn check_pod_usage(cert: &CertificateDer<'_>, pod: bool) -> Result<(), rustls::E
     };
     if pod {
         pod_identity_of(cert).map_err(|_| bad())?;
-    } else if is_pod_leaf(cert) {
+    } else if is_pod_leaf(cert) || has_reserved_identity(cert) {
         return Err(bad());
     }
     Ok(())
@@ -1544,18 +1590,101 @@ mod tests {
     #[test]
     fn pod_namespace_is_reserved_at_issuance() {
         let ca = Ca::generate("fleetr-ca", t0(), DAY).unwrap();
-        // No Pod-looking node/admin leaf, and no marker-less or malformed Pod leaf.
+        // No Pod- or Service-looking node/admin leaf (either reserved prefix, any
+        // case), and no marker-less or malformed Pod leaf.
         for usage in [Usage::Peer, Usage::Client, Usage::Server] {
-            assert!(matches!(
-                ca.issue_with("pod.web-0.r42", usage, t0(), HOUR),
-                Err(Error::BadPodIdentity)
-            ));
+            for identity in ["pod.web-0.r42", "svc.web", "POD.web-0.r42", "SVC.web"] {
+                assert!(
+                    matches!(
+                        ca.issue_with(identity, usage, t0(), HOUR),
+                        Err(Error::BadPodIdentity)
+                    ),
+                    "{identity} must be refused for {usage:?}"
+                );
+            }
         }
-        for identity in ["node-1", "pod.web-0", "pod.web-0.r0", "admin"] {
+        for identity in ["node-1", "pod.web-0", "pod.web-0.r0", "svc.web", "admin"] {
             assert!(matches!(
                 ca.issue_with(identity, Usage::Pod, t0(), HOUR),
                 Err(Error::BadPodIdentity)
             ));
+        }
+    }
+
+    /// Signs a peer-EKU leaf directly with the CA issuer, bypassing `issue_with`'s
+    /// guards: what another issuance path sharing the CA key could mint by mistake.
+    fn craft_leaf(ca: &Ca, cn: &str, sans: &[&str], ous: &[&str]) -> Leaf {
+        let mut params =
+            CertificateParams::new(sans.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        params.distinguished_name = DistinguishedName::new();
+        params.distinguished_name.push(DnType::CommonName, cn);
+        for ou in ous {
+            params
+                .distinguished_name
+                .push(DnType::OrganizationalUnitName, *ou);
+        }
+        params.is_ca = IsCa::ExplicitNoCa;
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = Usage::Peer.ekus();
+        params.serial_number = Some(SerialNumber::from_slice(&[0x40; 16]));
+        let not_after = validity_params(&mut params, t0(), HOUR).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &ca.issuer).unwrap().der().clone();
+        Leaf {
+            identity: cn.to_string(),
+            serial: u128::from_be_bytes([0x40; 16]),
+            usage: Usage::Peer,
+            cert,
+            key: PrivatePkcs8KeyDer::from(key.serialize_der()),
+            not_after,
+        }
+    }
+
+    #[test]
+    fn marker_less_reserved_identity_leaf_is_rejected_by_non_pod_verifiers() {
+        let ca = Ca::generate("fleetr-ca", t0(), DAY).unwrap();
+        let trust = Trust::new(&[ca.cert().clone()]).unwrap();
+        // Reserved identity in CN and SAN, in only one of them, and in upper case:
+        // none may pass as a node/agent/admin leaf, and none reloads as Peer.
+        for (cn, sans) in [
+            ("pod.web-0.r42", vec!["pod.web-0.r42"]),
+            ("svc.web", vec!["svc.web"]),
+            ("node-1", vec!["node-1", "pod.web-0.r42"]),
+            ("node-1", vec!["svc.web"]),
+            ("pod.web-0.r42", vec!["node-1"]),
+            ("svc.web", vec!["node-1"]),
+            ("POD.web-0.r42", vec!["POD.web-0.r42"]),
+        ] {
+            let leaf = craft_leaf(&ca, cn, &sans, &[]);
+            assert!(
+                trust.verify_client(&leaf.cert, t0()).is_err(),
+                "CN {cn} SAN {sans:?} must not verify as a client"
+            );
+            for name in &sans {
+                assert!(
+                    trust.verify_server(&leaf.cert, name, t0()).is_err(),
+                    "CN {cn} SAN {sans:?} must not verify as server {name}"
+                );
+            }
+            assert!(
+                matches!(Leaf::from_pem(&leaf.to_pem()), Err(Error::BadPem)),
+                "CN {cn} SAN {sans:?} must not reload as a non-Pod leaf"
+            );
+        }
+        // A Pod-shaped leaf with an extra OU or an extra SAN is refused by both
+        // verifier families (fail closed), not quietly treated as either kind.
+        for leaf in [
+            craft_leaf(&ca, "pod.web-0.r42", &["pod.web-0.r42"], &[POD_OU, "other"]),
+            craft_leaf(
+                &ca,
+                "pod.web-0.r42",
+                &["pod.web-0.r42", "node-1"],
+                &[POD_OU],
+            ),
+        ] {
+            assert!(trust.verify_client(&leaf.cert, t0()).is_err());
+            assert!(trust.verify_pod_client(&leaf.cert, t0()).is_err());
+            assert!(matches!(Leaf::from_pem(&leaf.to_pem()), Err(Error::BadPem)));
         }
     }
 
