@@ -38,6 +38,14 @@ pub enum Error {
     CaExpired,
     /// The PEM text is not a CA certificate with the matching signing key.
     BadPem,
+    /// The CA key is passphrase-encrypted but no passphrase was supplied.
+    PassphraseRequired,
+    /// The supplied passphrase does not decrypt the CA key (or the encrypted
+    /// key bytes are corrupted; the two are indistinguishable). Also returned
+    /// when encrypting with an empty passphrase.
+    BadPassphrase,
+    /// Encrypting the CA key failed (for example the system RNG was unavailable).
+    EncryptionFailed,
     /// The revocation list text, or a revocation entry, is malformed.
     BadRevocationList,
     /// A Pod identity, or a certificate presented as a Pod leaf, is malformed: wrong name,
@@ -53,6 +61,14 @@ impl fmt::Display for Error {
             Error::BadValidity => write!(f, "invalid certificate validity"),
             Error::CaExpired => write!(f, "the CA certificate has expired"),
             Error::BadPem => write!(f, "not a CA certificate with its matching signing key"),
+            Error::PassphraseRequired => {
+                write!(
+                    f,
+                    "the CA key is passphrase-encrypted; a passphrase is required"
+                )
+            }
+            Error::BadPassphrase => write!(f, "the passphrase does not decrypt the CA key"),
+            Error::EncryptionFailed => write!(f, "encrypting the CA key failed"),
             Error::BadRevocationList => write!(f, "malformed revocation list"),
             Error::BadPodIdentity => write!(f, "malformed Pod identity"),
         }
@@ -75,10 +91,12 @@ impl From<rustls::Error> for Error {
 
 /// A certificate authority: a self-signed CA certificate and its signing key.
 ///
-/// At-rest story for the CA key (decision): `to_pem` writes it unencrypted. The caller must store
-/// the text with mode 0600 on a trusted host only; this crate does no file I/O and does not
-/// encrypt.
-// shortcut: no passphrase-encrypted PKCS#8 for the CA key; revisit when the CA key must leave a trusted host (e.g. backups or a shared secret store).
+/// At-rest story for the CA key: `to_pem` writes it unencrypted (store with mode 0600 on a
+/// trusted host only), while `to_pem_encrypted` writes it as passphrase-encrypted PKCS#8 so a
+/// leaked credentials directory alone does not expose the CA. This crate does no file I/O and
+/// never logs or persists the passphrase; sourcing it is the caller's job.
+// shortcut: passphrase sourcing/UX in the fleetr binary is not wired yet; this crate only
+// provides the encrypted write/load form.
 pub struct Ca {
     issuer: Issuer<'static, KeyPair>,
     cert: CertificateDer<'static>,
@@ -346,10 +364,50 @@ impl Ca {
         format!("{}{}", cert, self.issuer.key().serialize_pem())
     }
 
+    /// Serializes the CA as PEM text with the signing key passphrase-encrypted:
+    /// the certificate followed by an `ENCRYPTED PRIVATE KEY` block holding
+    /// PBES2-encrypted PKCS#8 (scrypt + AES-256-CBC, via the `pkcs8` crate).
+    /// The passphrase is supplied by the caller and is never logged or
+    /// persisted here. An empty passphrase is rejected with
+    /// [`Error::BadPassphrase`] rather than silently producing a key anyone
+    /// can open. Load the result with [`Ca::from_pem_with_passphrase`].
+    pub fn to_pem_encrypted(&self, passphrase: &[u8]) -> Result<String, Error> {
+        use pkcs8::der::Decode as _;
+        if passphrase.is_empty() {
+            return Err(Error::BadPassphrase);
+        }
+        let der = self.issuer.key().serialize_der();
+        let info = pkcs8::PrivateKeyInfoRef::from_der(&der).map_err(|_| Error::EncryptionFailed)?;
+        let encrypted = info
+            .encrypt(passphrase)
+            .map_err(|_| Error::EncryptionFailed)?;
+        let cert = pem::encode(&pem::Pem::new("CERTIFICATE", self.cert.as_ref().to_vec()));
+        let key = pem::encode(&pem::Pem::new(
+            "ENCRYPTED PRIVATE KEY",
+            encrypted.as_bytes().to_vec(),
+        ));
+        Ok(format!("{cert}{key}"))
+    }
+
     /// Loads a CA written by [`Ca::to_pem`]. Fails with `Error::BadPem` when the text has no
     /// certificate or no key, when the certificate is not a CA (basicConstraints CA:TRUE and
-    /// keyCertSign), or when the key does not match the certificate.
+    /// keyCertSign), or when the key does not match the certificate. A passphrase-encrypted
+    /// key (see [`Ca::to_pem_encrypted`]) fails with [`Error::PassphraseRequired`] here; it
+    /// never falls back to a freshly generated CA.
     pub fn from_pem(text: &str) -> Result<Ca, Error> {
+        Self::from_pem_with_passphrase(text, None)
+    }
+
+    /// Loads a CA written by [`Ca::to_pem`] or [`Ca::to_pem_encrypted`],
+    /// auto-detecting the key form: a plaintext `PRIVATE KEY` block loads
+    /// unchanged (existing deployments keep working, `passphrase` is ignored),
+    /// while an `ENCRYPTED PRIVATE KEY` block is decrypted with `passphrase`.
+    /// An encrypted key with no passphrase fails with
+    /// [`Error::PassphraseRequired`] and a wrong passphrase with
+    /// [`Error::BadPassphrase`]; neither falls back to a freshly generated CA.
+    /// Other failures are `Error::BadPem`, as in [`Ca::from_pem`].
+    pub fn from_pem_with_passphrase(text: &str, passphrase: Option<&[u8]>) -> Result<Ca, Error> {
+        use pkcs8::der::Decode as _;
         let mut cert = None;
         let mut key = None;
         for block in pem::parse_many(text).map_err(|_| Error::BadPem)? {
@@ -358,6 +416,15 @@ impl Ca {
                     cert = Some(CertificateDer::from(block.contents().to_vec()))
                 }
                 "PRIVATE KEY" if key.is_none() => key = Some(KeyPair::try_from(block.contents())?),
+                "ENCRYPTED PRIVATE KEY" if key.is_none() => {
+                    let passphrase = passphrase.ok_or(Error::PassphraseRequired)?;
+                    let encrypted = pkcs8::EncryptedPrivateKeyInfoRef::from_der(block.contents())
+                        .map_err(|_| Error::BadPem)?;
+                    let der = encrypted
+                        .decrypt(passphrase)
+                        .map_err(|_| Error::BadPassphrase)?;
+                    key = Some(KeyPair::try_from(der.as_bytes())?);
+                }
                 _ => {}
             }
         }
@@ -1301,6 +1368,84 @@ mod tests {
             ))
         );
         assert!(matches!(Ca::from_pem(&leaf_pem), Err(Error::BadPem)));
+    }
+
+    #[test]
+    fn encrypted_ca_pem_round_trips_with_passphrase() {
+        use pkcs8::der::Decode as _;
+        let ca = Ca::generate("fleetr-ca", t0(), DAY).unwrap();
+        let text = ca.to_pem_encrypted(b"correct horse").unwrap();
+        // The stored key is the encrypted PKCS#8 structure, not a plain
+        // private key: it carries the encrypted tag, parses as
+        // EncryptedPrivateKeyInfo, and does not parse as a plaintext key.
+        // This fails if the stored bytes are ever actually plaintext.
+        assert!(text.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----"));
+        assert!(!text.contains("-----BEGIN PRIVATE KEY-----"));
+        let blocks = pem::parse_many(&text).unwrap();
+        let key_block = blocks
+            .iter()
+            .find(|b| b.tag() == "ENCRYPTED PRIVATE KEY")
+            .unwrap();
+        assert!(
+            pkcs8::EncryptedPrivateKeyInfoRef::from_der(key_block.contents()).is_ok(),
+            "stored key must be EncryptedPrivateKeyInfo"
+        );
+        assert!(KeyPair::try_from(key_block.contents()).is_err());
+        // The plaintext key DER must not appear inside the encrypted form.
+        let plain_der = ca.issuer.key().serialize_der();
+        assert!(
+            !key_block
+                .contents()
+                .windows(plain_der.len())
+                .any(|w| w == plain_der.as_slice()),
+            "plaintext key DER leaked into the encrypted form"
+        );
+
+        let reloaded = Ca::from_pem_with_passphrase(&text, Some(b"correct horse")).unwrap();
+        assert_eq!(reloaded.cert(), ca.cert());
+        assert_eq!(reloaded.not_after(), ca.not_after());
+        // Leaves issued by the reloaded CA verify against the original cert:
+        // the same key pair came back, not a freshly generated CA.
+        let leaf = reloaded.issue("node-1", t0(), HOUR).unwrap();
+        verify_server(ca.cert(), &leaf.cert, "node-1", t0()).unwrap();
+        verify_client(ca.cert(), &leaf.cert, t0()).unwrap();
+    }
+
+    #[test]
+    fn encrypted_ca_pem_rejects_missing_and_wrong_passphrase() {
+        let ca = Ca::generate("fleetr-ca", t0(), DAY).unwrap();
+        let text = ca.to_pem_encrypted(b"correct horse").unwrap();
+        assert!(matches!(
+            Ca::from_pem(&text),
+            Err(Error::PassphraseRequired)
+        ));
+        assert!(matches!(
+            Ca::from_pem_with_passphrase(&text, None),
+            Err(Error::PassphraseRequired)
+        ));
+        assert!(matches!(
+            Ca::from_pem_with_passphrase(&text, Some(b"wrong horse")),
+            Err(Error::BadPassphrase)
+        ));
+        assert!(matches!(
+            Ca::from_pem_with_passphrase(&text, Some(b"")),
+            Err(Error::BadPassphrase)
+        ));
+        // Encrypting with an empty passphrase is refused up front.
+        assert!(matches!(
+            ca.to_pem_encrypted(b""),
+            Err(Error::BadPassphrase)
+        ));
+    }
+
+    #[test]
+    fn plaintext_ca_pem_still_loads_with_or_without_passphrase() {
+        let ca = Ca::generate("fleetr-ca", t0(), DAY).unwrap();
+        let text = ca.to_pem();
+        for passphrase in [None, Some(b"unused".as_slice())] {
+            let reloaded = Ca::from_pem_with_passphrase(&text, passphrase).unwrap();
+            assert_eq!(reloaded.cert(), ca.cert());
+        }
     }
 
     fn is_revoked_err(r: Result<(), Error>) -> bool {
