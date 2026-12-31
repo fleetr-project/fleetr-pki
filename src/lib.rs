@@ -94,9 +94,9 @@ impl From<rustls::Error> for Error {
 /// At-rest story for the CA key: `to_pem` writes it unencrypted (store with mode 0600 on a
 /// trusted host only), while `to_pem_encrypted` writes it as passphrase-encrypted PKCS#8 so a
 /// leaked credentials directory alone does not expose the CA. This crate does no file I/O and
-/// never logs or persists the passphrase; sourcing it is the caller's job.
-// shortcut: passphrase sourcing/UX in the fleetr binary is not wired yet; this crate only
-// provides the encrypted write/load form.
+/// never logs or persists the passphrase; sourcing it is the caller's job. This crate only
+/// provides the encrypted write/load form; the fleetr binary sources the passphrase from
+/// the environment or a file (fleetr-project/fleetr#238).
 pub struct Ca {
     issuer: Issuer<'static, KeyPair>,
     cert: CertificateDer<'static>,
