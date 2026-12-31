@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyPair, KeyUsagePurpose, SerialNumber,
+    Issuer, KeyPair, KeyUsagePurpose, PublicKeyData, SerialNumber, SignatureAlgorithm,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{ResolvesClientCert, WebPkiServerVerifier};
@@ -51,6 +51,15 @@ pub enum Error {
     /// A Pod identity, or a certificate presented as a Pod leaf, is malformed: wrong name,
     /// wrong incarnation, or missing the Pod usage marker. See `docs/pod-mtls.md`.
     BadPodIdentity,
+    /// A certificate signing request is malformed or truncated, has trailing bytes,
+    /// or is larger than any CSR this crate accepts.
+    BadCsr,
+    /// A certificate signing request's self-signature does not verify against the
+    /// public key it carries, so the requester has not proved it holds that key.
+    BadCsrSignature,
+    /// A certificate signing request carries a public key algorithm this crate does
+    /// not issue for (only ECDSA P-384, the key [`Ca::issue_pod`] generates).
+    UnsupportedCsrKey,
 }
 
 impl fmt::Display for Error {
@@ -71,6 +80,13 @@ impl fmt::Display for Error {
             Error::EncryptionFailed => write!(f, "encrypting the CA key failed"),
             Error::BadRevocationList => write!(f, "malformed revocation list"),
             Error::BadPodIdentity => write!(f, "malformed Pod identity"),
+            Error::BadCsr => write!(f, "malformed certificate signing request"),
+            Error::BadCsrSignature => {
+                write!(f, "certificate signing request signature does not verify")
+            }
+            Error::UnsupportedCsrKey => {
+                write!(f, "unsupported public key algorithm in signing request")
+            }
         }
     }
 }
@@ -311,6 +327,84 @@ fn has_reserved_identity(cert: &CertificateDer<'_>) -> bool {
     }
 }
 
+/// Largest CSR [`Ca::sign_pod_csr`] accepts. A P-384 CSR is well under a kilobyte
+/// even with requested extensions; the cap bounds the untrusted input before any
+/// parsing, so a claimed length inside it can never drive an allocation.
+const MAX_CSR_DER: usize = 16 * 1024;
+
+// id-ecPublicKey, secp384r1 and ecdsa-with-SHA384: the one key/signature pair this
+// crate issues for (`KeyPair::generate`, hence `Ca::issue_pod`, is ECDSA P-384).
+const OID_EC_PUBLIC_KEY: &[u64] = &[1, 2, 840, 10045, 2, 1];
+const OID_SECP384R1: &[u64] = &[1, 3, 132, 0, 34];
+const OID_ECDSA_WITH_SHA384: &[u64] = &[1, 2, 840, 10045, 4, 3, 3];
+
+/// The public key extracted from a verified CSR, in the form rcgen signs a leaf
+/// for. Only the raw point is kept: everything else the CSR asked for is dropped.
+struct CsrPublicKey {
+    raw: Vec<u8>,
+}
+
+impl PublicKeyData for CsrPublicKey {
+    fn der_bytes(&self) -> &[u8] {
+        &self.raw
+    }
+
+    fn algorithm(&self) -> &'static SignatureAlgorithm {
+        &rcgen::PKCS_ECDSA_P384_SHA384
+    }
+}
+
+/// Parses and verifies an untrusted DER CSR and returns its public key. Nothing
+/// else in the request — subject, SANs, requested extensions — is even read, so
+/// none of it can leak into the leaf; [`Ca::sign_pod_csr`] stamps the authorized
+/// identity itself. The parser only slices the input (no allocation from claimed
+/// lengths) and the input is size-capped before it runs.
+fn verify_csr(csr_der: &[u8]) -> Result<CsrPublicKey, Error> {
+    use x509_parser::prelude::FromDer as _;
+    if csr_der.is_empty() || csr_der.len() > MAX_CSR_DER {
+        return Err(Error::BadCsr);
+    }
+    let (rest, csr) =
+        x509_parser::certification_request::X509CertificationRequest::from_der(csr_der)
+            .map_err(|_| Error::BadCsr)?;
+    if !rest.is_empty() {
+        return Err(Error::BadCsr);
+    }
+    let info = &csr.certification_request_info;
+    // PKCS#10 v1 is the only version; anything else is not a request we understand.
+    if info.version.0 != 0 {
+        return Err(Error::BadCsr);
+    }
+    let oid_is = |oid: &x509_parser::der_parser::oid::Oid<'_>, want: &[u64]| {
+        oid.iter()
+            .is_some_and(|parts| parts.eq(want.iter().copied()))
+    };
+    let spki = &info.subject_pki;
+    let curve_ok = spki
+        .algorithm
+        .parameters
+        .as_ref()
+        .and_then(|params| params.as_oid().ok())
+        .is_some_and(|curve| oid_is(&curve, OID_SECP384R1));
+    if !oid_is(&spki.algorithm.algorithm, OID_EC_PUBLIC_KEY)
+        || !curve_ok
+        || !oid_is(&csr.signature_algorithm.algorithm, OID_ECDSA_WITH_SHA384)
+    {
+        return Err(Error::UnsupportedCsrKey);
+    }
+    // Proof of possession: the self-signature must verify against the carried key.
+    // The algorithm was pinned above, so a failure here is a bad signature, not an
+    // unsupported one.
+    csr.verify_signature().map_err(|_| Error::BadCsrSignature)?;
+    let raw = spki.subject_public_key.data.as_ref();
+    // An uncompressed P-384 point; a verified signature over a malformed point
+    // must still not reach the leaf.
+    if raw.len() != 97 || raw[0] != 0x04 {
+        return Err(Error::BadCsr);
+    }
+    Ok(CsrPublicKey { raw: raw.to_vec() })
+}
+
 /// A leaf certificate for one identity, with its private key.
 #[derive(Debug)]
 pub struct Leaf {
@@ -321,6 +415,25 @@ pub struct Leaf {
     pub cert: CertificateDer<'static>,
     pub key: PrivatePkcs8KeyDer<'static>,
     pub not_after: SystemTime,
+}
+
+/// A Pod leaf certificate signed from a CSR by [`Ca::sign_pod_csr`]: the certificate
+/// only, never a private key — the key was generated by the requester and never
+/// reached the CA, so there is no key here to return or leak.
+#[derive(Debug)]
+pub struct PodLeafCert {
+    pub identity: PodIdentity,
+    /// Unique serial of this certificate; the name used to revoke it.
+    pub serial: u128,
+    pub cert: CertificateDer<'static>,
+    pub not_after: SystemTime,
+}
+
+impl PodLeafCert {
+    /// The leaf certificate as PEM text (no key; see the type docs).
+    pub fn to_pem(&self) -> String {
+        pem::encode(&pem::Pem::new("CERTIFICATE", self.cert.as_ref().to_vec()))
+    }
 }
 
 fn validity_params(
@@ -503,6 +616,72 @@ impl Ca {
         now: SystemTime,
         validity: Duration,
     ) -> Result<Leaf, Error> {
+        let (params, serial, not_after) = self.leaf_params(identity, usage, now, validity)?;
+        let key = KeyPair::generate()?;
+        let cert = params.signed_by(&key, &self.issuer)?.der().clone();
+        Ok(Leaf {
+            identity: identity.to_string(),
+            serial,
+            usage,
+            cert,
+            key: PrivatePkcs8KeyDer::from(key.serialize_der()),
+            not_after,
+        })
+    }
+
+    /// Signs a Pod leaf from a DER-encoded PKCS#10 certificate signing request,
+    /// without ever holding the Pod's private key: the target issuance flow in
+    /// `docs/pod-mtls.md`, where the agent generates the key on the bound node.
+    /// Returns only the leaf certificate ([`PodLeafCert`]).
+    ///
+    /// The CSR is untrusted input. Its self-signature must verify against the
+    /// public key it carries ([`Error::BadCsrSignature`] otherwise), the key must
+    /// be ECDSA P-384 — the only key this crate issues for, matching
+    /// [`Ca::issue_pod`] ([`Error::UnsupportedCsrKey`] otherwise) — and malformed,
+    /// truncated, oversized or trailing-byte input is [`Error::BadCsr`]; none of
+    /// these panic or allocate from a length the input merely claims. Every
+    /// identity the CSR requests is ignored — subject CN and OUs, SANs, requested
+    /// extensions and EKUs, even a requested CA basic constraint: CN, the single
+    /// DNS SAN, the `fleetr-pod` OU marker and the EKUs are stamped from the
+    /// authorized `identity` exactly as [`Ca::issue_pod`] stamps them, so a CSR
+    /// asking for another Pod, a node identity or extra SANs still yields a leaf
+    /// for exactly `identity`. Authorizing that the requester may hold a leaf for
+    /// `identity` is the caller's job; this primitive only binds the key to it.
+    ///
+    /// Validity clamping and serial allocation behave as in [`Ca::issue_pod`]:
+    /// the leaf never outlives the CA, and a rejected CSR is refused before any
+    /// serial is drawn.
+    pub fn sign_pod_csr(
+        &self,
+        csr_der: &[u8],
+        identity: &PodIdentity,
+        now: SystemTime,
+        validity: Duration,
+    ) -> Result<PodLeafCert, Error> {
+        let public_key = verify_csr(csr_der)?;
+        let (params, serial, not_after) =
+            self.leaf_params(&identity.to_string(), Usage::Pod, now, validity)?;
+        let cert = params.signed_by(&public_key, &self.issuer)?.der().clone();
+        Ok(PodLeafCert {
+            identity: identity.clone(),
+            serial,
+            cert,
+            not_after,
+        })
+    }
+
+    /// The stamped leaf parameters shared by [`Ca::issue_with`] and
+    /// [`Ca::sign_pod_csr`], so both paths mint identical leaves apart from whose
+    /// key pair it is: reserved-namespace guards, CN/SAN/OU/EKU stamping, serial
+    /// allocation and validity clamping to the CA. Returns the params, the serial
+    /// drawn for them, and the clamped `not_after`.
+    fn leaf_params(
+        &self,
+        identity: &str,
+        usage: Usage,
+        now: SystemTime,
+        validity: Duration,
+    ) -> Result<(CertificateParams, u128, SystemTime), Error> {
         if now >= self.not_after {
             return Err(Error::CaExpired);
         }
@@ -536,16 +715,7 @@ impl Ca {
         params.serial_number = Some(SerialNumber::from_slice(&raw));
         let not_after = validity_params(&mut params, now, validity)?.min(self.not_after);
         params.not_after = not_after.into();
-        let key = KeyPair::generate()?;
-        let cert = params.signed_by(&key, &self.issuer)?.der().clone();
-        Ok(Leaf {
-            identity: identity.to_string(),
-            serial: u128::from_be_bytes(raw),
-            usage,
-            cert,
-            key: PrivatePkcs8KeyDer::from(key.serialize_der()),
-            not_after,
-        })
+        Ok((params, u128::from_be_bytes(raw), not_after))
     }
 
     /// Rotation helper: returns a fresh certificate for the same identity once `leaf` is within
@@ -1730,6 +1900,154 @@ mod tests {
             assert!(trust.verify_pod_client(&leaf.cert, t0()).is_err());
             assert!(trust.verify_pod_server(&leaf.cert, &id, t0()).is_err());
         }
+    }
+
+    /// Builds a CSR for `key` requesting `cn`, `ous`, `sans` and code-signing EKU
+    /// plus CA basic constraints: everything a hostile or confused requester might
+    /// ask for, all of which `sign_pod_csr` must ignore.
+    fn make_csr(key: &KeyPair, cn: &str, ous: &[&str], sans: &[&str]) -> Vec<u8> {
+        let mut params =
+            CertificateParams::new(sans.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        params.distinguished_name = DistinguishedName::new();
+        params.distinguished_name.push(DnType::CommonName, cn);
+        for ou in ous {
+            params
+                .distinguished_name
+                .push(DnType::OrganizationalUnitName, *ou);
+        }
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::CodeSigning];
+        params
+            .serialize_request(key)
+            .unwrap()
+            .der()
+            .as_ref()
+            .to_vec()
+    }
+
+    #[test]
+    fn csr_requested_identity_is_ignored_and_authorized_identity_stamped() {
+        let ca = Ca::generate("fleetr-ca", t0(), DAY).unwrap();
+        let trust = Trust::new(&[ca.cert().clone()]).unwrap();
+        let id = PodIdentity::new("web-0", 42).unwrap();
+        // The key is generated here, outside the CA: the signer never holds it.
+        let key = KeyPair::generate().unwrap();
+        // The CSR asks for another Pod, a node and a Service name, an admin OU,
+        // code-signing EKU and CA basic constraints.
+        let csr = make_csr(
+            &key,
+            "pod.evil.r1",
+            &["admin"],
+            &["pod.evil.r1", "node-1", "svc.web"],
+        );
+        let leaf = ca.sign_pod_csr(&csr, &id, t0(), HOUR).unwrap();
+        assert_eq!(leaf.identity, id);
+        assert_eq!(leaf.not_after, t0() + HOUR);
+        // Exactly the authorized identity: CN and the single DNS SAN agree on it
+        // (pod_identity_of refuses extra SANs), with the Pod marker.
+        assert_eq!(pod_identity_of(&leaf.cert).unwrap(), id);
+        assert_eq!(trust.verify_pod_client(&leaf.cert, t0()).unwrap(), id);
+        trust.verify_pod_server(&leaf.cert, &id, t0()).unwrap();
+        // Not usable as a node/agent/admin leaf, under any requested name.
+        assert!(trust.verify_client(&leaf.cert, t0()).is_err());
+        for name in ["pod.web-0.r42", "pod.evil.r1", "node-1"] {
+            assert!(trust.verify_server(&leaf.cert, name, t0()).is_err());
+        }
+        let (_, parsed) = x509_parser::parse_x509_certificate(&leaf.cert).unwrap();
+        // The leaf is bound to the requester's key, and only that key.
+        assert_eq!(
+            parsed.public_key().subject_public_key.data.as_ref(),
+            key.public_key_raw()
+        );
+        // Requested CA status and code-signing EKU did not survive stamping.
+        assert!(!parsed.is_ca());
+        let eku = parsed.extended_key_usage().unwrap().unwrap().value;
+        assert!(eku.server_auth && eku.client_auth && !eku.code_signing);
+        // PEM form carries the certificate only.
+        assert!(leaf.to_pem().contains("BEGIN CERTIFICATE"));
+        assert!(!leaf.to_pem().contains("PRIVATE KEY"));
+    }
+
+    #[test]
+    fn csr_bad_signature_and_malformed_input_are_rejected() {
+        let ca = Ca::generate("fleetr-ca", t0(), DAY).unwrap();
+        let id = PodIdentity::new("web-0", 42).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let csr = make_csr(&key, "pod.web-0.r42", &[], &["pod.web-0.r42"]);
+
+        // A flipped signature byte: distinct error, and no leaf.
+        let mut corrupted = csr.clone();
+        *corrupted.last_mut().unwrap() ^= 0x01;
+        assert!(matches!(
+            ca.sign_pod_csr(&corrupted, &id, t0(), HOUR),
+            Err(Error::BadCsrSignature)
+        ));
+        // The rejection consumed nothing: the intact CSR still signs, with a
+        // serial distinct from the next leaf's.
+        let leaf = ca.sign_pod_csr(&csr, &id, t0(), HOUR).unwrap();
+        let again = ca.sign_pod_csr(&csr, &id, t0(), HOUR).unwrap();
+        assert_ne!(leaf.serial, again.serial);
+
+        // Malformed input is BadCsr, never a panic: empty, garbage, truncated,
+        // trailing bytes, oversized, and a header claiming a huge length.
+        let mut trailing = csr.clone();
+        trailing.push(0);
+        let mut huge_claim = vec![0x30, 0x84, 0xff, 0xff, 0xff, 0xff];
+        huge_claim.extend_from_slice(&csr);
+        for bad in [
+            Vec::new(),
+            b"not a csr".to_vec(),
+            csr[..csr.len() / 2].to_vec(),
+            trailing,
+            vec![0x30; MAX_CSR_DER + 1],
+            huge_claim,
+        ] {
+            assert!(
+                matches!(ca.sign_pod_csr(&bad, &id, t0(), HOUR), Err(Error::BadCsr)),
+                "input of {} bytes must be BadCsr",
+                bad.len()
+            );
+        }
+    }
+
+    #[test]
+    fn csr_with_unsupported_key_algorithm_is_rejected() {
+        let ca = Ca::generate("fleetr-ca", t0(), DAY).unwrap();
+        let id = PodIdentity::new("web-0", 42).unwrap();
+        // Valid self-signed CSRs, but for keys this crate does not issue for.
+        for alg in [&rcgen::PKCS_ED25519, &rcgen::PKCS_ECDSA_P256_SHA256] {
+            let key = KeyPair::generate_for(alg).unwrap();
+            let csr = make_csr(&key, "pod.web-0.r42", &[], &["pod.web-0.r42"]);
+            assert!(matches!(
+                ca.sign_pod_csr(&csr, &id, t0(), HOUR),
+                Err(Error::UnsupportedCsrKey)
+            ));
+        }
+    }
+
+    #[test]
+    fn csr_leaf_validity_is_clamped_to_the_ca() {
+        let ca = Ca::generate("fleetr-ca", t0(), DAY).unwrap();
+        let id = PodIdentity::new("web-0", 42).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let csr = make_csr(&key, "pod.web-0.r42", &[], &["pod.web-0.r42"]);
+        // Asking past the CA's expiry clamps to it, exactly like issue_pod.
+        let leaf = ca.sign_pod_csr(&csr, &id, t0(), DAY * 10).unwrap();
+        assert_eq!(leaf.not_after, ca.not_after());
+        let trust = Trust::new(&[ca.cert().clone()]).unwrap();
+        trust
+            .verify_pod_server(&leaf.cert, &id, ca.not_after() - Duration::from_secs(1))
+            .unwrap();
+        // Zero validity and signing at/after CA expiry fail as in issue_pod.
+        assert!(matches!(
+            ca.sign_pod_csr(&csr, &id, t0(), Duration::ZERO),
+            Err(Error::BadValidity)
+        ));
+        assert!(matches!(
+            ca.sign_pod_csr(&csr, &id, ca.not_after(), HOUR),
+            Err(Error::CaExpired)
+        ));
     }
 
     #[test]
