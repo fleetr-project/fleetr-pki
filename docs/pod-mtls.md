@@ -80,8 +80,12 @@ node it runs on. The target flow is therefore CSR-based:
 leaf. That is the interim primitive the tests exercise, not the target flow: it may
 only be used by a caller that already holds the CA key and delivers the leaf key to
 the bound agent over the authenticated agent channel without persisting it. The
-CSR-signing primitive is a child issue below; `issue_pod` stays for tests and for
-the server-side interim path.
+CSR-signing primitive is `Ca::sign_pod_csr` (child issue 1, done): it verifies
+the CSR's self-signature, accepts only the ECDSA P-384 keys this crate issues for,
+ignores every identity the CSR requests, stamps CN/SAN/OU/EKU from the authorized
+`PodIdentity`, and returns only the leaf certificate. `issue_pod` stays for tests
+and for the server-side interim path. The next step is the API issuance endpoint
+and authorization (child issue 3).
 
 ## Delivery into the Pod
 
@@ -121,8 +125,8 @@ verifiers of this crate:
   from them, which node/API/agent endpoints use — reject any leaf carrying the
   `fleetr-pod` marker, even when the caller asks for its exact identity string, and
   any leaf whose CN or a DNS SAN is in the reserved `pod.`/`svc.` namespaces even
-  without the marker. That second half matters once the CSR-signing child issue
-  adds another issuance path sharing the CA key: a stamping bug there must not
+  without the marker. That second half matters because the CSR-signing path
+  (`Ca::sign_pod_csr`) shares the CA key: a stamping bug there must not
   produce a Pod-identity leaf that node/API endpoints accept.
 - `Trust::verify_pod_client` and `Trust::verify_pod_server` require a well-formed
   Pod leaf: marker present, CN and single DNS SAN agreeing, identity parsing
@@ -158,6 +162,9 @@ Pod mTLS is meaningful only once Pod networking and Service identity exist
 
 - `PodIdentity`: typed name + create revision, strict parse/format round-trip.
 - `Usage::Pod` and `Ca::issue_pod`, with the reserved-namespace issuance guards.
+- `Ca::sign_pod_csr`: CSR signing for Pod leaves (child issue 1) — signature
+  verified, requested identity ignored, authorized identity stamped, leaf
+  certificate only returned.
 - `pod_identity_of`: extracts the identity from a presented certificate, checking
   marker, CN and SAN agreement (shape only, no chain check).
 - `Trust::verify_pod_client` / `Trust::verify_pod_server`: chain, EKU, expiry,
@@ -170,9 +177,9 @@ Pod mTLS is meaningful only once Pod networking and Service identity exist
 Proposed, in sequence. Each is independently executable once its dependencies
 close; cross-repo children are listed for the planner to file in their repos.
 
-1. **CSR signing primitive for Pod leaves** — fleetr-pki. Verify a CSR's signature,
-   ignore its requested identity, stamp CN/SAN/OU/EKU from an authorized
-   `PodIdentity`, return only the leaf certificate. Depends on: this issue.
+1. ~~**CSR signing primitive for Pod leaves**~~ — done (`Ca::sign_pod_csr`,
+   fleetr-project/fleetr-pki#14). The next step is child issue 3, the API
+   issuance endpoint.
 2. **Pod TLS configs** — fleetr-pki. `Trust::pod_server_config` /
    `pod_client_config` built on the Pod verifiers, with a resolver that refuses to
    present a non-Pod leaf, so Pod endpoints cannot accidentally use the node
