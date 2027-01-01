@@ -186,8 +186,11 @@ Pod mTLS is meaningful only once Pod networking and Service identity exist
   revocation and usage separation, returning/pinning the incarnation.
 - `ServiceIdentity`: typed Service name, strict parse/format round-trip.
 - `Usage::Service` and `Ca::issue_service`, with the same reserved-namespace
-  issuance guards and lifetime clamp as Pod leaves. Primitives only: no CSR
-  variant and no issuance policy yet.
+  issuance guards and lifetime clamp as Pod leaves.
+- `Ca::sign_service_csr`: CSR signing for Service leaves, mirroring
+  `Ca::sign_pod_csr` — signature verified, requested identity ignored,
+  authorized identity stamped, leaf certificate only returned. Primitives
+  only: no issuance policy yet.
 - `service_identity_of` and `Trust::verify_service_client` /
   `verify_service_server`: the Service counterparts of the Pod helpers,
   returning/pinning the Service name.
