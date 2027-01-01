@@ -155,8 +155,8 @@ plus the OU marker, in the verifiers of this crate:
 Limit, stated plainly: a generic TLS stack that does not use this crate's
 verifiers sees only the EKUs and would accept a Pod leaf as a peer leaf. Every
 fleetr endpoint must therefore verify through `Trust`; an endpoint that builds its
-own webpki verifier silently drops the separation. The child issue for Pod TLS
-configs exists to make the right thing the easy thing.
+own webpki verifier silently drops the separation. The Pod TLS configs below make
+the right thing the easy thing for Pod endpoints.
 
 Authorization between Pods (which Pod may talk to which) is not decided here; a
 verified Pod identity is the input such a policy would consume, and it is out of
@@ -184,6 +184,12 @@ Pod mTLS is meaningful only once Pod networking and Service identity exist
   marker, CN and SAN agreement (shape only, no chain check).
 - `Trust::verify_pod_client` / `Trust::verify_pod_server`: chain, EKU, expiry,
   revocation and usage separation, returning/pinning the incarnation.
+- `Trust::pod_server_config` / `Trust::pod_client_config` (child issue 2): rustls
+  configs built on the Pod verifiers, with session resumption disabled like the
+  node configs. They present through `PodLeafResolver`, which pins one Pod
+  incarnation and refuses to present a non-Pod leaf (node, Service or CA) or a
+  leaf for another incarnation, at construction, at renewal swap, and again at
+  presentation time.
 - `ServiceIdentity`: typed Service name, strict parse/format round-trip.
 - `Usage::Service` and `Ca::issue_service`, with the same reserved-namespace
   issuance guards and lifetime clamp as Pod leaves.
@@ -206,10 +212,8 @@ close; cross-repo children are listed for the planner to file in their repos.
 1. ~~**CSR signing primitive for Pod leaves**~~ — done (`Ca::sign_pod_csr`,
    fleetr-project/fleetr-pki#14). The next step is child issue 3, the API
    issuance endpoint.
-2. **Pod TLS configs** — fleetr-pki. `Trust::pod_server_config` /
-   `pod_client_config` built on the Pod verifiers, with a resolver that refuses to
-   present a non-Pod leaf, so Pod endpoints cannot accidentally use the node
-   configs. Depends on: this issue.
+2. ~~**Pod TLS configs**~~ — done (`Trust::pod_server_config` /
+   `pod_client_config` with `PodLeafResolver`, fleetr-project/fleetr-pki#20).
 3. **API issuance endpoint and authorization** — fleetr-api (companion in fleetr).
    Accept a Pod CSR from an agent, check node binding and create revision, sign via
    child 1, record issued serials per incarnation for revocation. Depends on:
