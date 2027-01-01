@@ -180,6 +180,11 @@ Pod mTLS is meaningful only once Pod networking and Service identity exist
 - `Ca::sign_pod_csr`: CSR signing for Pod leaves (child issue 1) — signature
   verified, requested identity ignored, authorized identity stamped, leaf
   certificate only returned.
+- `generate_pod_csr`: the agent-side counterpart — a fresh ECDSA P-384 key pair
+  and a DER CSR for it that claims no identity at all (no CN, OU, SAN or
+  requested extensions, so no reserved-namespace name), returning the private
+  key as PEM for the agent's mode-0400 tmpfs delivery. The key must never leave
+  the Node; only the CSR is sent for signing.
 - `pod_identity_of`: extracts the identity from a presented certificate, checking
   marker, CN and SAN agreement (shape only, no chain check).
 - `Trust::verify_pod_client` / `Trust::verify_pod_server`: chain, EKU, expiry,
@@ -219,7 +224,9 @@ close; cross-repo children are listed for the planner to file in their repos.
    child 1, record issued serials per incarnation for revocation. Depends on:
    child 1.
 4. **Agent key generation, delivery and renewal** — fleetr-agent (companion in
-   fleetr). Generate the key on the node, request the leaf via child 3, mount it
+   fleetr). The crate-side generation primitive is done (`generate_pod_csr`,
+   fleetr-project/fleetr-pki#22); the agent wiring remains. Generate the key on
+   the node, request the leaf via child 3, mount it
    tmpfs 0400 into the Pod, renew at two thirds of validity, delete on Pod
    removal. Gated on Pod networking existing. Depends on: children 2, 3 and
    fleetr-project/fleetr-runtime#14.
