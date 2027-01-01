@@ -51,6 +51,9 @@ pub enum Error {
     /// A Pod identity, or a certificate presented as a Pod leaf, is malformed: wrong name,
     /// wrong incarnation, or missing the Pod usage marker. See `docs/pod-mtls.md`.
     BadPodIdentity,
+    /// A Service identity, or a certificate presented as a Service leaf, is malformed:
+    /// wrong name or missing the Service usage marker. See `docs/pod-mtls.md`.
+    BadServiceIdentity,
     /// A certificate signing request is malformed or truncated, has trailing bytes,
     /// or is larger than any CSR this crate accepts.
     BadCsr,
@@ -80,6 +83,7 @@ impl fmt::Display for Error {
             Error::EncryptionFailed => write!(f, "encrypting the CA key failed"),
             Error::BadRevocationList => write!(f, "malformed revocation list"),
             Error::BadPodIdentity => write!(f, "malformed Pod identity"),
+            Error::BadServiceIdentity => write!(f, "malformed Service identity"),
             Error::BadCsr => write!(f, "malformed certificate signing request"),
             Error::BadCsrSignature => {
                 write!(f, "certificate signing request signature does not verify")
@@ -135,6 +139,18 @@ pub enum Usage {
     /// [`Trust::verify_server`], and a non-Pod leaf is rejected by
     /// [`Trust::verify_pod_client`] and [`Trust::verify_pod_server`].
     Pod,
+    /// Service traffic only: a leaf naming a Service (`svc.<name>`), held by whatever
+    /// terminates traffic for that Service. Like [`Usage::Pod`] the extended key usages
+    /// are the same as [`Usage::Peer`] (the holder accepts connections for the Service
+    /// and may dial as it), so separation comes from the Service identity and its own
+    /// usage marker; see `docs/pod-mtls.md`. A Service leaf is rejected by
+    /// [`Trust::verify_client`], [`Trust::verify_server`],
+    /// [`Trust::verify_pod_client`] and [`Trust::verify_pod_server`], and every
+    /// non-Service leaf is rejected by [`Trust::verify_service_client`] and
+    /// [`Trust::verify_service_server`]. Which Pods may hold a Service leaf, and for
+    /// how long, is issuance policy decided outside this crate; this variant is the
+    /// primitive only.
+    Service,
 }
 
 impl Usage {
@@ -142,7 +158,7 @@ impl Usage {
         match self {
             Usage::Server => vec![ExtendedKeyUsagePurpose::ServerAuth],
             Usage::Client => vec![ExtendedKeyUsagePurpose::ClientAuth],
-            Usage::Peer | Usage::Pod => vec![
+            Usage::Peer | Usage::Pod | Usage::Service => vec![
                 ExtendedKeyUsagePurpose::ServerAuth,
                 ExtendedKeyUsagePurpose::ClientAuth,
             ],
@@ -154,6 +170,11 @@ impl Usage {
 /// verifiers in this crate, not a secret: only the CA can mint a certificate carrying it
 /// that chains to a trusted anchor.
 const POD_OU: &str = "fleetr-pod";
+
+/// Subject organizational unit that marks a leaf as a Service leaf, the counterpart
+/// of [`POD_OU`]: a distinct marker, so a Service leaf and a Pod leaf are never
+/// interchangeable even though their extended key usages match.
+const SVC_OU: &str = "fleetr-svc";
 
 /// 1-63 chars of `[a-z0-9-]`, starting and ending with an alphanumeric: the same rule
 /// fleetr-api applies to resource names.
@@ -241,37 +262,112 @@ impl std::str::FromStr for PodIdentity {
     }
 }
 
+/// The identity a Service leaf is issued to: the Service's name. Unlike a
+/// [`PodIdentity`] it carries no create revision — a Service name is stable across
+/// Pod incarnations, so the leaf names the Service itself, not whichever Pod
+/// currently terminates its traffic. Which Pods may hold such a leaf, and for how
+/// long, is issuance policy outside this crate (see `docs/pod-mtls.md`); this type
+/// is the naming primitive only.
+///
+/// The canonical text form is `svc.<name>`, also the leaf's subject CN and its single
+/// DNS SAN, so a peer maps a verified identity back to the Service name without a
+/// lookup and can dial the Service by that name. The `svc.` prefix is a reserved
+/// namespace: [`Ca::issue_with`] refuses it for non-Service usages.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ServiceIdentity {
+    name: String,
+}
+
+impl ServiceIdentity {
+    /// Fails with [`Error::BadServiceIdentity`] when `name` is not a DNS label
+    /// (the rule fleetr-api enforces for resource names).
+    pub fn new(name: impl Into<String>) -> Result<ServiceIdentity, Error> {
+        let name = name.into();
+        if !is_dns_label(&name) {
+            return Err(Error::BadServiceIdentity);
+        }
+        Ok(ServiceIdentity { name })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl fmt::Display for ServiceIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "svc.{}", self.name)
+    }
+}
+
+impl std::str::FromStr for ServiceIdentity {
+    type Err = Error;
+
+    /// Parses the canonical `svc.<name>` form. Anything else — extra labels, a
+    /// non-DNS-label name, different case — is rejected, so two different strings
+    /// never name the same Service.
+    fn from_str(s: &str) -> Result<ServiceIdentity, Error> {
+        let mut parts = s.split('.');
+        let (Some("svc"), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(Error::BadServiceIdentity);
+        };
+        ServiceIdentity::new(name)
+    }
+}
+
 /// Extracts the [`PodIdentity`] from a presented certificate. This checks only the
 /// identity shape and the Pod usage marker (subject OU, CN and the single DNS SAN all
 /// agreeing); it does not check the chain, expiry or revocation. Use
 /// [`Trust::verify_pod_client`] / [`Trust::verify_pod_server`] for a presented leaf.
 pub fn pod_identity_of(cert: &CertificateDer<'_>) -> Result<PodIdentity, Error> {
-    let (_, parsed) =
-        x509_parser::parse_x509_certificate(cert).map_err(|_| Error::BadPodIdentity)?;
+    marked_identity_of(cert, POD_OU, || Error::BadPodIdentity)
+}
+
+/// Extracts the [`ServiceIdentity`] from a presented certificate, the Service
+/// counterpart of [`pod_identity_of`]: identity shape and the Service usage marker
+/// only, no chain, expiry or revocation check. Use
+/// [`Trust::verify_service_client`] / [`Trust::verify_service_server`] for a
+/// presented leaf.
+pub fn service_identity_of(cert: &CertificateDer<'_>) -> Result<ServiceIdentity, Error> {
+    marked_identity_of(cert, SVC_OU, || Error::BadServiceIdentity)
+}
+
+/// The shared shape check behind [`pod_identity_of`] and [`service_identity_of`]:
+/// the subject carries exactly the one usage marker `ou`, and the CN and the single
+/// DNS SAN agree on an identity that parses strictly as `T`.
+fn marked_identity_of<T>(
+    cert: &CertificateDer<'_>,
+    ou: &str,
+    bad: fn() -> Error,
+) -> Result<T, Error>
+where
+    T: std::str::FromStr<Err = Error>,
+{
+    let (_, parsed) = x509_parser::parse_x509_certificate(cert).map_err(|_| bad())?;
     let mut ous = parsed.subject().iter_organizational_unit();
-    let is_pod =
-        matches!(ous.next(), Some(ou) if ou.as_str() == Ok(POD_OU)) && ous.next().is_none();
-    if !is_pod {
-        return Err(Error::BadPodIdentity);
+    let marked =
+        matches!(ous.next(), Some(found) if found.as_str() == Ok(ou)) && ous.next().is_none();
+    if !marked {
+        return Err(bad());
     }
     let cn = parsed
         .subject()
         .iter_common_name()
         .next()
         .and_then(|cn| cn.as_str().ok())
-        .ok_or(Error::BadPodIdentity)?;
-    let identity: PodIdentity = cn.parse()?;
+        .ok_or_else(bad)?;
+    let identity: T = cn.parse()?;
     let san = parsed
         .subject_alternative_name()
-        .map_err(|_| Error::BadPodIdentity)?
-        .ok_or(Error::BadPodIdentity)?;
+        .map_err(|_| bad())?
+        .ok_or_else(bad)?;
     let mut names = san.value.general_names.iter();
     let only = match (names.next(), names.next()) {
         (Some(x509_parser::extensions::GeneralName::DNSName(name)), None) => *name,
-        _ => return Err(Error::BadPodIdentity),
+        _ => return Err(bad()),
     };
     if only != cn {
-        return Err(Error::BadPodIdentity);
+        return Err(bad());
     }
     Ok(identity)
 }
@@ -279,19 +375,27 @@ pub fn pod_identity_of(cert: &CertificateDer<'_>) -> Result<PodIdentity, Error> 
 /// True when `cert` carries the Pod usage marker, whatever its identity shape. The
 /// node/agent/admin verifiers reject such leaves outright.
 fn is_pod_leaf(cert: &CertificateDer<'_>) -> bool {
+    has_ou(cert, POD_OU)
+}
+
+/// True when `cert` carries the Service usage marker, whatever its identity shape.
+fn is_service_leaf(cert: &CertificateDer<'_>) -> bool {
+    has_ou(cert, SVC_OU)
+}
+
+fn has_ou(cert: &CertificateDer<'_>, ou: &str) -> bool {
     let Ok((_, parsed)) = x509_parser::parse_x509_certificate(cert) else {
         return false;
     };
     let found = parsed
         .subject()
         .iter_organizational_unit()
-        .any(|ou| ou.as_str() == Ok(POD_OU));
+        .any(|found| found.as_str() == Ok(ou));
     found
 }
 
 /// True when `identity` is in a reserved namespace: `pod.` for Pod incarnations and
-/// `svc.` for the future Service identity. DNS names are case-insensitive, so the
-/// prefix check is too.
+/// `svc.` for Services. DNS names are case-insensitive, so the prefix check is too.
 fn is_reserved_identity(identity: &str) -> bool {
     identity
         .get(..4)
@@ -598,17 +702,33 @@ impl Ca {
         self.issue_with(&identity.to_string(), Usage::Pod, now, validity)
     }
 
+    /// Issues a [`Usage::Service`] leaf for a Service; see `docs/pod-mtls.md`.
+    /// Primitives only: authorizing which caller may hold a leaf for `identity`,
+    /// and delivering it, is issuance policy outside this crate.
+    // shortcut: no CSR-signing variant (cf. `sign_pod_csr`) until the Service
+    // issuance policy decides who holds the key; revisit with that decision.
+    pub fn issue_service(
+        &self,
+        identity: &ServiceIdentity,
+        now: SystemTime,
+        validity: Duration,
+    ) -> Result<Leaf, Error> {
+        self.issue_with(&identity.to_string(), Usage::Service, now, validity)
+    }
+
     /// Issues a leaf certificate for `identity` (subject CN and DNS SAN) for `usage`, from
     /// `now` for `validity`. The leaf gets a random serial. The leaf's `not_after` is
     /// clamped to the CA's; once `now` reaches the CA's `not_after` this returns
     /// `Error::CaExpired`.
     ///
-    /// The `pod.` and `svc.` identity namespaces are reserved (`svc.` for the future
-    /// Service identity in `docs/pod-mtls.md`, so nothing can squat it meanwhile): [`Usage::Pod`] requires an identity
-    /// that parses as a [`PodIdentity`] and stamps the Pod usage marker into the subject,
-    /// and every other usage refuses a `pod.` or `svc.` identity, so this crate cannot mint a
-    /// Pod-looking node/agent/admin leaf or a marker-less Pod leaf. The verifiers enforce
-    /// the same reservation on presented leaves, marker or not.
+    /// The `pod.` and `svc.` identity namespaces are reserved (see
+    /// `docs/pod-mtls.md`): [`Usage::Pod`] requires an identity that parses as a
+    /// [`PodIdentity`] and stamps the Pod usage marker into the subject,
+    /// [`Usage::Service`] likewise with a [`ServiceIdentity`] and the Service
+    /// marker, and every other usage refuses a `pod.` or `svc.` identity, so this
+    /// crate cannot mint a Pod- or Service-looking node/agent/admin leaf or a
+    /// marker-less Pod/Service leaf. The verifiers enforce the same reservation on
+    /// presented leaves, marker or not.
     pub fn issue_with(
         &self,
         identity: &str,
@@ -689,16 +809,23 @@ impl Ca {
             Usage::Pod => {
                 identity.parse::<PodIdentity>()?;
             }
+            Usage::Service => {
+                identity.parse::<ServiceIdentity>()?;
+            }
             _ if is_reserved_identity(identity) => return Err(Error::BadPodIdentity),
             _ => {}
         }
         let mut params = CertificateParams::new(vec![identity.to_string()])?;
         params.distinguished_name = DistinguishedName::new();
         params.distinguished_name.push(DnType::CommonName, identity);
-        if usage == Usage::Pod {
-            params
+        match usage {
+            Usage::Pod => params
                 .distinguished_name
-                .push(DnType::OrganizationalUnitName, POD_OU);
+                .push(DnType::OrganizationalUnitName, POD_OU),
+            Usage::Service => params
+                .distinguished_name
+                .push(DnType::OrganizationalUnitName, SVC_OU),
+            _ => {}
         }
         params.is_ca = IsCa::ExplicitNoCa;
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
@@ -794,19 +921,28 @@ impl Leaf {
             .flatten()
             .ok_or(Error::BadPem)?
             .value;
-        // A reserved-namespace identity (or the Pod marker) reloads only as a
-        // well-formed Pod leaf; a marker-less `pod.`/`svc.` leaf minted by another
-        // issuance path must not come back as `Usage::Peer`/`Server`/`Client`.
-        let pod_shaped = eku.server_auth && eku.client_auth && is_pod_leaf(&cert);
-        if (has_reserved_identity(&cert) || is_pod_leaf(&cert)) && !pod_shaped {
+        // A reserved-namespace identity (or a Pod/Service marker) reloads only as a
+        // well-formed Pod or Service leaf; a marker-less `pod.`/`svc.` leaf minted
+        // by another issuance path must not come back as
+        // `Usage::Peer`/`Server`/`Client`.
+        let marked =
+            eku.server_auth && eku.client_auth && (is_pod_leaf(&cert) || is_service_leaf(&cert));
+        if (has_reserved_identity(&cert) || is_pod_leaf(&cert) || is_service_leaf(&cert)) && !marked
+        {
             return Err(Error::BadPem);
         }
         let usage = match (eku.server_auth, eku.client_auth) {
             (true, true) if is_pod_leaf(&cert) => {
                 // A marked Pod leaf must also carry a well-formed Pod identity,
-                // or a reload would resurrect it as something it is not.
+                // or a reload would resurrect it as something it is not. A leaf
+                // carrying both markers fails here: the shape check allows
+                // exactly one OU.
                 pod_identity_of(&cert).map_err(|_| Error::BadPem)?;
                 Usage::Pod
+            }
+            (true, true) if is_service_leaf(&cert) => {
+                service_identity_of(&cert).map_err(|_| Error::BadPem)?;
+                Usage::Service
             }
             (true, true) => Usage::Peer,
             (true, false) => Usage::Server,
@@ -1044,34 +1180,38 @@ impl Trust {
     }
 
     fn client_verifier(&self) -> Result<Arc<RevokingClientVerifier>, Error> {
-        self.client_verifier_for(false)
+        self.client_verifier_for(Endpoint::Node)
     }
 
-    /// `pod` selects the usage separation: `false` rejects Pod leaves (node/agent/admin
-    /// endpoints), `true` requires a well-formed Pod leaf (Pod endpoints).
-    fn client_verifier_for(&self, pod: bool) -> Result<Arc<RevokingClientVerifier>, Error> {
+    fn client_verifier_for(
+        &self,
+        endpoint: Endpoint,
+    ) -> Result<Arc<RevokingClientVerifier>, Error> {
         let inner = WebPkiClientVerifier::builder_with_provider(self.roots.clone(), provider())
             .build()
             .map_err(general)?;
         Ok(Arc::new(RevokingClientVerifier {
             inner,
             revoked: self.revoked.clone(),
-            pod,
+            endpoint,
         }))
     }
 
     fn server_verifier(&self) -> Result<Arc<RevokingServerVerifier>, Error> {
-        self.server_verifier_for(false)
+        self.server_verifier_for(Endpoint::Node)
     }
 
-    fn server_verifier_for(&self, pod: bool) -> Result<Arc<RevokingServerVerifier>, Error> {
+    fn server_verifier_for(
+        &self,
+        endpoint: Endpoint,
+    ) -> Result<Arc<RevokingServerVerifier>, Error> {
         let inner = WebPkiServerVerifier::builder_with_provider(self.roots.clone(), provider())
             .build()
             .map_err(general)?;
         Ok(Arc::new(RevokingServerVerifier {
             inner,
             revoked: self.revoked.clone(),
-            pod,
+            endpoint,
         }))
     }
 
@@ -1105,7 +1245,7 @@ impl Trust {
         cert: &CertificateDer<'_>,
         now: SystemTime,
     ) -> Result<PodIdentity, Error> {
-        self.client_verifier_for(true)?
+        self.client_verifier_for(Endpoint::Pod)?
             .verify_client_cert(cert, &[], unix(now))?;
         pod_identity_of(cert)
     }
@@ -1120,7 +1260,36 @@ impl Trust {
         now: SystemTime,
     ) -> Result<(), Error> {
         let name = ServerName::try_from(identity.to_string()).map_err(general)?;
-        self.server_verifier_for(true)?
+        self.server_verifier_for(Endpoint::Pod)?
+            .verify_server_cert(cert, &[], &name, &[], unix(now))?;
+        Ok(())
+    }
+
+    /// Checks that `cert` is a Service leaf chaining to a trusted CA, valid at `now`
+    /// for client authentication and not revoked, and returns the Service it names.
+    /// A Pod or node/agent/admin leaf is rejected even though it chains to the same
+    /// CA.
+    pub fn verify_service_client(
+        &self,
+        cert: &CertificateDer<'_>,
+        now: SystemTime,
+    ) -> Result<ServiceIdentity, Error> {
+        self.client_verifier_for(Endpoint::Service)?
+            .verify_client_cert(cert, &[], unix(now))?;
+        service_identity_of(cert)
+    }
+
+    /// Checks that `cert` is a Service leaf for exactly `identity`, chaining to a
+    /// trusted CA, valid at `now` for server authentication and not revoked. A leaf
+    /// for another Service is rejected.
+    pub fn verify_service_server(
+        &self,
+        cert: &CertificateDer<'_>,
+        identity: &ServiceIdentity,
+        now: SystemTime,
+    ) -> Result<(), Error> {
+        let name = ServerName::try_from(identity.to_string()).map_err(general)?;
+        self.server_verifier_for(Endpoint::Service)?
             .verify_server_cert(cert, &[], &name, &[], unix(now))?;
         Ok(())
     }
@@ -1153,18 +1322,30 @@ impl Trust {
     }
 }
 
+/// Which kind of endpoint a verifier guards, selecting the usage separation:
+/// `Node` rejects Pod and Service leaves (node/agent/admin endpoints), `Pod`
+/// requires a well-formed Pod leaf, `Service` a well-formed Service leaf.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Endpoint {
+    Node,
+    Pod,
+    Service,
+}
+
 #[derive(Debug)]
 struct RevokingClientVerifier {
     inner: Arc<dyn ClientCertVerifier>,
     revoked: SharedRevocations,
-    pod: bool,
+    endpoint: Endpoint,
 }
 
 /// Usage separation, checked after chain/EKU/expiry: a Pod endpoint accepts only
-/// well-formed Pod leaves, every other endpoint rejects Pod leaves outright — by the
-/// usage marker and by the reserved `pod.`/`svc.` identity namespaces, so a
-/// marker-less reserved-identity leaf from another issuance path is refused too.
-fn check_pod_usage(cert: &CertificateDer<'_>, pod: bool) -> Result<(), rustls::Error> {
+/// well-formed Pod leaves and a Service endpoint only well-formed Service leaves,
+/// so neither leaf kind verifies as the other; a node/agent/admin endpoint rejects
+/// both outright — by the usage markers and by the reserved `pod.`/`svc.` identity
+/// namespaces, so a marker-less reserved-identity leaf from another issuance path
+/// is refused too.
+fn check_usage(cert: &CertificateDer<'_>, endpoint: Endpoint) -> Result<(), rustls::Error> {
     let bad = || {
         rustls::Error::InvalidCertificate(CertificateError::Other(rustls::OtherError(Arc::new(
             std::io::Error::new(
@@ -1173,10 +1354,19 @@ fn check_pod_usage(cert: &CertificateDer<'_>, pod: bool) -> Result<(), rustls::E
             ),
         ))))
     };
-    if pod {
-        pod_identity_of(cert).map_err(|_| bad())?;
-    } else if is_pod_leaf(cert) || has_reserved_identity(cert) {
-        return Err(bad());
+    match endpoint {
+        Endpoint::Pod => {
+            pod_identity_of(cert).map_err(|_| bad())?;
+        }
+        Endpoint::Service => {
+            service_identity_of(cert).map_err(|_| bad())?;
+        }
+        Endpoint::Node
+            if is_pod_leaf(cert) || is_service_leaf(cert) || has_reserved_identity(cert) =>
+        {
+            return Err(bad());
+        }
+        Endpoint::Node => {}
     }
     Ok(())
 }
@@ -1203,7 +1393,7 @@ impl ClientCertVerifier for RevokingClientVerifier {
         let ok = self
             .inner
             .verify_client_cert(end_entity, intermediates, now)?;
-        check_pod_usage(end_entity, self.pod)?;
+        check_usage(end_entity, self.endpoint)?;
         self.revoked.check(end_entity)?;
         Ok(ok)
     }
@@ -1235,7 +1425,7 @@ impl ClientCertVerifier for RevokingClientVerifier {
 struct RevokingServerVerifier {
     inner: Arc<WebPkiServerVerifier>,
     revoked: SharedRevocations,
-    pod: bool,
+    endpoint: Endpoint,
 }
 
 impl ServerCertVerifier for RevokingServerVerifier {
@@ -1254,7 +1444,7 @@ impl ServerCertVerifier for RevokingServerVerifier {
             ocsp_response,
             now,
         )?;
-        check_pod_usage(end_entity, self.pod)?;
+        check_usage(end_entity, self.endpoint)?;
         self.revoked.check(end_entity)?;
         Ok(ok)
     }
@@ -2185,6 +2375,203 @@ mod tests {
             &id,
             t0()
         )));
+    }
+
+    #[test]
+    fn service_identity_round_trips_and_rejects_garbage() {
+        let id = ServiceIdentity::new("web").unwrap();
+        assert_eq!(id.to_string(), "svc.web");
+        assert_eq!("svc.web".parse::<ServiceIdentity>().unwrap(), id);
+        assert_eq!(id.name(), "web");
+        // A Service identity is not a Pod identity and vice versa.
+        assert!("svc.web".parse::<PodIdentity>().is_err());
+        assert!("pod.web.r42".parse::<ServiceIdentity>().is_err());
+        for bad in [
+            "",
+            "web",
+            "svc.",
+            "svc.web.extra",
+            "svc..web",
+            "svc.Web",
+            "SVC.web",
+            "svc.-web",
+            "svc.web-",
+            "svc.web_1",
+            "svc.web/r42",
+        ] {
+            assert!(
+                matches!(
+                    bad.parse::<ServiceIdentity>(),
+                    Err(Error::BadServiceIdentity)
+                ),
+                "{bad:?} must not parse"
+            );
+        }
+        assert!(ServiceIdentity::new("a".repeat(64)).is_err());
+        assert!(ServiceIdentity::new("a".repeat(63)).is_ok());
+        assert!(ServiceIdentity::new("").is_err());
+    }
+
+    #[test]
+    fn service_leaf_is_rejected_for_pod_node_and_admin_and_vice_versa() {
+        let ca = Ca::generate("fleetr-ca", t0(), DAY).unwrap();
+        let trust = Trust::new(&[ca.cert().clone()]).unwrap();
+        let id = ServiceIdentity::new("web").unwrap();
+        let svc = ca.issue_service(&id, t0(), HOUR).unwrap();
+        assert_eq!(svc.usage, Usage::Service);
+        assert_eq!(svc.identity, "svc.web");
+        assert_eq!(service_identity_of(&svc.cert).unwrap(), id);
+
+        // As a Service it verifies in both directions, naming the Service.
+        assert_eq!(trust.verify_service_client(&svc.cert, t0()).unwrap(), id);
+        trust.verify_service_server(&svc.cert, &id, t0()).unwrap();
+        // Another Service is a different identity.
+        let other = ServiceIdentity::new("api").unwrap();
+        assert!(trust
+            .verify_service_server(&svc.cert, &other, t0())
+            .is_err());
+
+        // The same leaf must not pass as a Pod, node, agent or admin leaf, even
+        // when the caller asks for its exact identity string.
+        assert!(matches!(
+            pod_identity_of(&svc.cert),
+            Err(Error::BadPodIdentity)
+        ));
+        assert!(trust.verify_pod_client(&svc.cert, t0()).is_err());
+        assert!(trust
+            .verify_pod_server(&svc.cert, &PodIdentity::new("web", 42).unwrap(), t0())
+            .is_err());
+        assert!(trust.verify_client(&svc.cert, t0()).is_err());
+        assert!(trust.verify_server(&svc.cert, "svc.web", t0()).is_err());
+        assert!(verify_client(ca.cert(), &svc.cert, t0()).is_err());
+
+        // And Pod/node/admin leaves must not pass as a Service.
+        let pod = ca
+            .issue_pod(&PodIdentity::new("web-0", 42).unwrap(), t0(), HOUR)
+            .unwrap();
+        for leaf in [&pod, &ca.issue("node-1", t0(), HOUR).unwrap()] {
+            assert!(matches!(
+                service_identity_of(&leaf.cert),
+                Err(Error::BadServiceIdentity)
+            ));
+            assert!(trust.verify_service_client(&leaf.cert, t0()).is_err());
+            assert!(trust.verify_service_server(&leaf.cert, &id, t0()).is_err());
+        }
+        // Pod behavior is unchanged by the Service primitives.
+        assert_eq!(
+            trust.verify_pod_client(&pod.cert, t0()).unwrap(),
+            PodIdentity::new("web-0", 42).unwrap()
+        );
+    }
+
+    #[test]
+    fn service_namespace_is_reserved_at_issuance() {
+        let ca = Ca::generate("fleetr-ca", t0(), DAY).unwrap();
+        // No Service-looking leaf under any other usage, and no malformed or
+        // Pod-identity Service leaf.
+        for usage in [Usage::Peer, Usage::Client, Usage::Server, Usage::Pod] {
+            for identity in ["svc.web", "SVC.web"] {
+                assert!(
+                    ca.issue_with(identity, usage, t0(), HOUR).is_err(),
+                    "{identity} must be refused for {usage:?}"
+                );
+            }
+        }
+        for identity in ["web", "svc.", "svc.web.extra", "svc.Web", "pod.web.r42"] {
+            assert!(
+                matches!(
+                    ca.issue_with(identity, Usage::Service, t0(), HOUR),
+                    Err(Error::BadServiceIdentity)
+                ),
+                "{identity} must be refused for Usage::Service"
+            );
+        }
+        // Validity clamping matches Pod issuance: never past the CA.
+        let leaf = ca
+            .issue_service(&ServiceIdentity::new("web").unwrap(), t0(), DAY * 10)
+            .unwrap();
+        assert_eq!(leaf.not_after, ca.not_after());
+    }
+
+    #[test]
+    fn service_leaf_reload_renewal_and_revocation_keep_the_separation() {
+        let ca = Ca::generate("fleetr-ca", t0(), DAY).unwrap();
+        let revoked = SharedRevocations::default();
+        let trust = Trust::new(&[ca.cert().clone()])
+            .unwrap()
+            .with_revocations(revoked.clone());
+        let id = ServiceIdentity::new("web").unwrap();
+        let svc = ca.issue_service(&id, t0(), HOUR).unwrap();
+
+        // Reload keeps Usage::Service instead of collapsing to Peer (same EKUs).
+        let back = Leaf::from_pem(&svc.to_pem()).unwrap();
+        assert_eq!(back.usage, Usage::Service);
+        assert_eq!(back.identity, "svc.web");
+        assert!(trust.verify_client(&back.cert, t0()).is_err());
+        assert!(trust.verify_pod_client(&back.cert, t0()).is_err());
+
+        // Renewal keeps the Service usage and identity.
+        let renewed = ca.renew(&svc, t0() + HOUR, HOUR, HOUR).unwrap().unwrap();
+        assert_eq!(renewed.usage, Usage::Service);
+        assert_eq!(
+            trust
+                .verify_service_client(&renewed.cert, t0() + HOUR)
+                .unwrap(),
+            id
+        );
+
+        // Revocation applies to Service leaves too.
+        revoked.revoke_leaf(&svc).unwrap();
+        assert!(is_revoked_err(
+            trust.verify_service_client(&svc.cert, t0()).map(|_| ())
+        ));
+        assert!(is_revoked_err(trust.verify_service_server(
+            &svc.cert,
+            &id,
+            t0()
+        )));
+    }
+
+    #[test]
+    fn marked_service_leaf_with_wrong_identity_is_rejected_everywhere() {
+        let ca = Ca::generate("fleetr-ca", t0(), DAY).unwrap();
+        let trust = Trust::new(&[ca.cert().clone()]).unwrap();
+        // The Service marker with a node identity, with a Pod identity, with an
+        // extra OU, with both markers, and with an extra SAN: none may verify as
+        // anything, and none reloads.
+        for leaf in [
+            craft_leaf(&ca, "node-1", &["node-1"], &[SVC_OU]),
+            craft_leaf(&ca, "pod.web.r42", &["pod.web.r42"], &[SVC_OU]),
+            craft_leaf(&ca, "svc.web", &["svc.web"], &[SVC_OU, "other"]),
+            craft_leaf(&ca, "svc.web", &["svc.web"], &[SVC_OU, POD_OU]),
+            craft_leaf(&ca, "svc.web", &["svc.web", "node-1"], &[SVC_OU]),
+        ] {
+            assert!(trust.verify_client(&leaf.cert, t0()).is_err());
+            assert!(trust.verify_pod_client(&leaf.cert, t0()).is_err());
+            assert!(trust.verify_service_client(&leaf.cert, t0()).is_err());
+            assert!(
+                matches!(Leaf::from_pem(&leaf.to_pem()), Err(Error::BadPem)),
+                "CN {} must not reload",
+                leaf.identity
+            );
+        }
+    }
+
+    #[test]
+    fn handshake_rejects_a_service_leaf_at_a_node_endpoint() {
+        let now = SystemTime::now();
+        let ca = Ca::generate("fleetr-ca", now, DAY).unwrap();
+        let server = ca.issue("node-1", now, HOUR).unwrap();
+        let svc = ca
+            .issue_service(&ServiceIdentity::new("web").unwrap(), now, HOUR)
+            .unwrap();
+        // Service leaf as the client certificate of a node/API endpoint: refused
+        // live, not only by the verify_* helpers.
+        assert!(handshake(
+            client_config(ca.cert(), &svc).unwrap(),
+            server_config(ca.cert(), &server).unwrap()
+        )
+        .is_err());
     }
 
     #[test]
