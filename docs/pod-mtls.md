@@ -1,9 +1,9 @@
 # Pod-to-Pod mTLS: design and first slice
 
 Status: design plus the crate-side primitives described under "Implemented in this
-crate". Nothing here enables Pod traffic yet: Pod networking, Service identity and
-agent injection do not exist, and until they do no Pod leaf may be issued for real
-traffic (see "Precondition"). This document is the deliverable of
+crate". Nothing here enables Pod traffic yet: Pod networking, Service issuance
+policy and agent injection do not exist, and until they do no Pod or Service leaf
+may be issued for real traffic (see "Precondition"). This document is the deliverable of
 fleetr-project/fleetr-pki#7; the remaining work is listed under "Child issues" for the
 planner to file.
 
@@ -34,12 +34,21 @@ pod.<name>.r<create_revision>     e.g. pod.web-0.r42
 - Parsing is strict: exactly the canonical form. Extra labels, a leading zero, a
   sign, revision 0 ("not stored yet") and non-DNS-label names are all rejected, so
   two different strings never name the same incarnation.
-- Service identity is reserved but not implemented: `svc.<name>` for the future
-  Service resource. A Service name is stable across Pod incarnations, so it cannot
-  carry a create revision; how a Service leaf is issued (to which Pods, with what
-  lifetime) is decided in the Service child issue below. Meanwhile `Ca::issue_with`
-  refuses both the `pod.` and `svc.` prefixes for non-Pod usages, so no node, agent
-  or admin leaf can squat either namespace.
+- Service identity mirrors the Pod form without the incarnation:
+  `svc.<name>`, where `<name>` is the Service's `metadata.name` under the same
+  DNS-label rule. A Service name is stable across Pod incarnations, so it cannot
+  carry a create revision; the leaf names the Service itself, not whichever Pod
+  terminates its traffic. The identity string is likewise the CN and single DNS
+  SAN, the subject carries organizational unit `fleetr-svc` (a distinct marker
+  from `fleetr-pod`, so the two leaf kinds are never interchangeable), and parsing
+  is equally strict: exactly `svc.<name>`, no extra labels, no other case. The
+  primitives are implemented (`ServiceIdentity`, `Usage::Service`,
+  `Ca::issue_service`, `service_identity_of`, `Trust::verify_service_client` /
+  `verify_service_server`); how a Service leaf is issued — to which Pods, with
+  what lifetime, CSR-based or not — is issuance policy still to be decided (child
+  issue 6 below), and stays out of this crate. `Ca::issue_with` refuses the
+  `pod.` prefix for non-Pod usages and the `svc.` prefix for non-Service usages,
+  so no node, agent or admin leaf can squat either namespace.
 
 Hypothesis: a CN longer than the X.520 upper bound of 64 chars (a 63-char Pod name
 plus the prefix and revision) is accepted by rcgen and x509-parser — verified by
@@ -116,26 +125,32 @@ and authorization (child issue 3).
 
 ## Usage separation
 
-A Pod leaf must not be usable as a node, agent or admin leaf, and vice versa. The
-extended key usages cannot express this (a Pod both dials and accepts, like a peer),
-so separation is enforced by identity namespace plus the OU marker, in the
-verifiers of this crate:
+A Pod leaf must not be usable as a node, agent or admin leaf, and vice versa; a
+Service leaf must not verify as any of those, nor as a Pod leaf, and vice versa.
+The extended key usages cannot express this (a Pod both dials and accepts, like a
+peer; a Service leaf likewise), so separation is enforced by identity namespace
+plus the OU marker, in the verifiers of this crate:
 
 - `Trust::verify_client` and `Trust::verify_server` — and the rustls configs built
   from them, which node/API/agent endpoints use — reject any leaf carrying the
-  `fleetr-pod` marker, even when the caller asks for its exact identity string, and
-  any leaf whose CN or a DNS SAN is in the reserved `pod.`/`svc.` namespaces even
-  without the marker. That second half matters because the CSR-signing path
-  (`Ca::sign_pod_csr`) shares the CA key: a stamping bug there must not
-  produce a Pod-identity leaf that node/API endpoints accept.
+  `fleetr-pod` or `fleetr-svc` marker, even when the caller asks for its exact
+  identity string, and any leaf whose CN or a DNS SAN is in the reserved
+  `pod.`/`svc.` namespaces even without the marker. That second half matters
+  because the CSR-signing path (`Ca::sign_pod_csr`) shares the CA key: a stamping
+  bug there must not produce a Pod-identity leaf that node/API endpoints accept.
 - `Trust::verify_pod_client` and `Trust::verify_pod_server` require a well-formed
   Pod leaf: marker present, CN and single DNS SAN agreeing, identity parsing
-  strictly. A node/agent/admin leaf is rejected even though it chains to the same
-  CA. `verify_pod_server` additionally pins the exact incarnation.
-- At issuance, `Usage::Pod` requires a parseable Pod identity and stamps the
-  marker; other usages refuse the reserved prefixes. Reloading a leaf from PEM
-  keeps `Usage::Pod` instead of collapsing it to `Usage::Peer` (same EKUs), refuses
-  a marker-less reserved-identity leaf outright, and renewal keeps the usage.
+  strictly. A node/agent/admin or Service leaf is rejected even though it chains
+  to the same CA. `verify_pod_server` additionally pins the exact incarnation.
+- `Trust::verify_service_client` and `Trust::verify_service_server` are the
+  Service counterparts: well-formed Service leaf required, the Service name
+  returned/pinned, Pod and node/agent/admin leaves rejected.
+- At issuance, `Usage::Pod` requires a parseable Pod identity and stamps the Pod
+  marker, `Usage::Service` likewise with the Service marker; other usages refuse
+  the reserved prefixes. Reloading a leaf from PEM keeps `Usage::Pod` /
+  `Usage::Service` instead of collapsing it to `Usage::Peer` (same EKUs), refuses
+  a marker-less reserved-identity leaf (or a leaf carrying both markers) outright,
+  and renewal keeps the usage.
 
 Limit, stated plainly: a generic TLS stack that does not use this crate's
 verifiers sees only the EKUs and would accept a Pod leaf as a peer leaf. Every
@@ -169,8 +184,16 @@ Pod mTLS is meaningful only once Pod networking and Service identity exist
   marker, CN and SAN agreement (shape only, no chain check).
 - `Trust::verify_pod_client` / `Trust::verify_pod_server`: chain, EKU, expiry,
   revocation and usage separation, returning/pinning the incarnation.
-- Pod-leaf rejection in the existing client/server verifiers and rustls configs.
-- PEM reload and renewal preserve the Pod usage.
+- `ServiceIdentity`: typed Service name, strict parse/format round-trip.
+- `Usage::Service` and `Ca::issue_service`, with the same reserved-namespace
+  issuance guards and lifetime clamp as Pod leaves. Primitives only: no CSR
+  variant and no issuance policy yet.
+- `service_identity_of` and `Trust::verify_service_client` /
+  `verify_service_server`: the Service counterparts of the Pod helpers,
+  returning/pinning the Service name.
+- Pod- and Service-leaf rejection in the existing client/server verifiers and
+  rustls configs.
+- PEM reload and renewal preserve the Pod and Service usages.
 
 ## Child issues
 
@@ -197,7 +220,8 @@ close; cross-repo children are listed for the planner to file in their repos.
    fleetr-pki/fleetr-agent companions as needed. Push `SharedRevocations` updates
    on Pod deletion/reschedule so revocation lands before leaf expiry. Depends on:
    children 3, 4.
-6. **Service identity** — fleetr-pki design plus fleetr-api/fleetr-ctrl
-   companions. Decide `svc.<name>` issuance (which Pods may hold it, lifetime,
-   rotation on endpoint change) once the Service resource exists. Depends on: the
-   Service resource from fleetr-project/fleetr-runtime#14.
+6. **Service identity issuance** — fleetr-api/fleetr-ctrl companions. The
+   crate-side primitives are done (fleetr-project/fleetr-pki#16); decide
+   `svc.<name>` issuance policy (which Pods may hold it, lifetime, CSR-based or
+   not, rotation on endpoint change) once the Service resource exists. Depends
+   on: the Service resource from fleetr-project/fleetr-runtime#14.
