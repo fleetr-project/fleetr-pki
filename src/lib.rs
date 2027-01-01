@@ -559,6 +559,68 @@ impl ServiceLeafCert {
     }
 }
 
+/// A fresh Pod key pair and the certificate signing request for it, as generated
+/// by [`generate_pod_csr`] on the Node the Pod is bound to.
+///
+/// `key_pem` is the private key in PEM form, for the agent's owner-only file
+/// delivery into the Pod (mode 0400 on tmpfs; see `docs/pod-mtls.md`). The key
+/// must never leave the Node: only `csr_der` is sent to the API server, which
+/// signs it via [`Ca::sign_pod_csr`] and returns the leaf certificate. Nothing
+/// secret is stored in an API object, and the key is deleted with the Pod's
+/// runtime state.
+pub struct PodCsrRequest {
+    /// The private key as PEM text. Secret: deliver mode 0400 on tmpfs, never
+    /// send it off the Node, and never log it.
+    pub key_pem: String,
+    /// The PKCS#10 certificate signing request in DER form, the form the API
+    /// endpoint takes. Carries no identity (see [`generate_pod_csr`]).
+    pub csr_der: Vec<u8>,
+}
+
+// Hand-written so the private key can never end up in a log line through a
+// stray `{:?}` on the request.
+impl fmt::Debug for PodCsrRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PodCsrRequest")
+            .field("key_pem", &"<redacted>")
+            .field("csr_der", &format_args!("{} bytes", self.csr_der.len()))
+            .finish()
+    }
+}
+
+/// Generates a fresh Pod key pair and a CSR for it: the agent-side half of the
+/// issuance flow in `docs/pod-mtls.md`, run on the Node the Pod is bound to so
+/// the private key never leaves that Node. The key is ECDSA P-384, the same
+/// algorithm [`Ca::sign_pod_csr`] accepts for Pod leaves (and the one
+/// [`Ca::issue_pod`] generates), so the CSR it returns signs unchanged.
+///
+/// The CSR asserts no identity at all: no subject CN or OU, no SANs, no
+/// requested extensions — in particular no reserved-namespace (`pod.`/`svc.`)
+/// name, so a generated CSR can never look pre-authorized. That is deliberate:
+/// `sign_pod_csr` ignores requested identity and stamps the authorized
+/// [`PodIdentity`] itself, so there is nothing for the requester to claim, and
+/// this function takes no identity argument that could be mistaken for one.
+/// Which Pod the leaf is for is decided by the API server's authorization of
+/// the request, not by anything in the CSR.
+///
+/// The returned private key ([`PodCsrRequest::key_pem`]) must never leave the
+/// Node; the agent delivers it into the Pod mode 0400 on tmpfs and deletes it
+/// with the Pod's runtime state (see `docs/pod-mtls.md`). Only the CSR
+/// ([`PodCsrRequest::csr_der`]) is sent for signing.
+pub fn generate_pod_csr() -> Result<PodCsrRequest, Error> {
+    let key = KeyPair::generate()?;
+    // Empty subject and no SANs/extensions: the CSR proves possession of the
+    // key and claims nothing else. `CertificateParams::new` would otherwise
+    // default the CN to rcgen's placeholder, so clear the name explicitly.
+    let mut params = CertificateParams::new(Vec::<String>::new())?;
+    params.distinguished_name = DistinguishedName::new();
+    let csr = params.serialize_request(&key)?;
+    Ok(PodCsrRequest {
+        key_pem: key.serialize_pem(),
+        csr_der: csr.der().as_ref().to_vec(),
+    })
+}
+
 fn validity_params(
     params: &mut CertificateParams,
     now: SystemTime,
@@ -2439,6 +2501,86 @@ mod tests {
             ca.sign_pod_csr(&csr, &id, ca.not_after(), HOUR),
             Err(Error::CaExpired)
         ));
+    }
+
+    #[test]
+    fn generated_pod_csr_round_trips_through_sign_pod_csr() {
+        let ca = Ca::generate("fleetr-ca", t0(), DAY).unwrap();
+        let trust = Trust::new(&[ca.cert().clone()]).unwrap();
+        let id = PodIdentity::new("web-0", 42).unwrap();
+        // Generated outside the CA, as the agent does on the bound Node: the
+        // signer only ever sees the CSR, never the key.
+        let request = generate_pod_csr().unwrap();
+        let leaf = ca.sign_pod_csr(&request.csr_der, &id, t0(), HOUR).unwrap();
+        assert_eq!(leaf.identity, id);
+        assert_eq!(pod_identity_of(&leaf.cert).unwrap(), id);
+        assert_eq!(trust.verify_pod_client(&leaf.cert, t0()).unwrap(), id);
+        trust.verify_pod_server(&leaf.cert, &id, t0()).unwrap();
+        // The returned key PEM is the leaf's key pair, so the agent can pair
+        // the signed leaf with the key it generated.
+        assert!(request.key_pem.contains("BEGIN PRIVATE KEY"));
+        let key = KeyPair::from_pem(&request.key_pem).unwrap();
+        let (_, parsed) = x509_parser::parse_x509_certificate(&leaf.cert).unwrap();
+        assert_eq!(
+            parsed.public_key().subject_public_key.data.as_ref(),
+            key.public_key_raw()
+        );
+        // The key must not leak through Debug formatting of the request.
+        assert!(!format!("{request:?}").contains("PRIVATE KEY"));
+    }
+
+    #[test]
+    fn generated_pod_csr_claims_no_identity_and_keys_are_fresh() {
+        use x509_parser::prelude::FromDer as _;
+        let first = generate_pod_csr().unwrap();
+        let second = generate_pod_csr().unwrap();
+        // Every generation is a fresh key pair, so a rescheduled Pod never
+        // reuses the previous Node's key.
+        assert_ne!(first.key_pem, second.key_pem);
+        assert_ne!(first.csr_der, second.csr_der);
+        for request in [&first, &second] {
+            let (rest, csr) =
+                x509_parser::certification_request::X509CertificationRequest::from_der(
+                    &request.csr_der,
+                )
+                .unwrap();
+            assert!(rest.is_empty());
+            let info = &csr.certification_request_info;
+            // No subject identity at all — no CN or OU, reserved-namespace
+            // (`pod.`/`svc.`) or otherwise — so the CSR cannot look
+            // pre-authorized for any Pod or Service.
+            assert_eq!(info.subject.iter_common_name().count(), 0);
+            assert_eq!(info.subject.iter_organizational_unit().count(), 0);
+            // And no requested extensions, so no SAN can sneak a reserved
+            // name in either; the signer stamps identity from authorization.
+            assert!(info.attributes().is_empty());
+        }
+    }
+
+    #[test]
+    fn generated_pod_csr_signed_for_another_identity_stamps_only_that_one() {
+        let ca = Ca::generate("fleetr-ca", t0(), DAY).unwrap();
+        let trust = Trust::new(&[ca.cert().clone()]).unwrap();
+        let intended = PodIdentity::new("web-0", 42).unwrap();
+        let authorized = PodIdentity::new("db-0", 7).unwrap();
+        // The request was generated for one Pod but the signer authorizes a
+        // different identity: only the authorized one is stamped, and the
+        // leaf verifies for it alone.
+        let request = generate_pod_csr().unwrap();
+        let leaf = ca
+            .sign_pod_csr(&request.csr_der, &authorized, t0(), HOUR)
+            .unwrap();
+        assert_eq!(pod_identity_of(&leaf.cert).unwrap(), authorized);
+        assert_eq!(
+            trust.verify_pod_client(&leaf.cert, t0()).unwrap(),
+            authorized
+        );
+        trust
+            .verify_pod_server(&leaf.cert, &authorized, t0())
+            .unwrap();
+        assert!(trust
+            .verify_pod_server(&leaf.cert, &intended, t0())
+            .is_err());
     }
 
     #[test]
