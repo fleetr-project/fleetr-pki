@@ -1210,6 +1210,79 @@ impl ResolvesClientCert for LeafResolver {
     }
 }
 
+/// The Pod counterpart of [`LeafResolver`]: holds the current leaf of one Pod
+/// incarnation for [`Trust::pod_server_config`] / [`Trust::pod_client_config`], so a
+/// Pod endpoint cannot accidentally present a node, Service or CA leaf. Construction
+/// and [`PodLeafResolver::swap`] refuse any leaf that is not a well-formed Pod leaf
+/// for the same incarnation (see [`pod_identity_of`]); a renewal keeps the identity
+/// and swaps in, a leaf for another Pod or another incarnation does not. The
+/// resolvers re-check the leaf before presenting it, so even a leaf that somehow
+/// bypassed those checks is never presented.
+pub struct PodLeafResolver {
+    inner: Arc<LeafResolver>,
+    identity: PodIdentity,
+}
+
+impl fmt::Debug for PodLeafResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PodLeafResolver")
+    }
+}
+
+impl PodLeafResolver {
+    /// Fails with [`Error::BadPodIdentity`] when `leaf` is not a well-formed Pod
+    /// leaf. The incarnation it names is pinned for the resolver's lifetime.
+    pub fn new(leaf: &Leaf) -> Result<Arc<PodLeafResolver>, Error> {
+        Ok(Arc::new(PodLeafResolver {
+            identity: pod_identity_of(&leaf.cert)?,
+            inner: LeafResolver::new(leaf)?,
+        }))
+    }
+
+    /// Makes `leaf` — a renewal of the same Pod incarnation — the certificate
+    /// presented from the next handshake on. A non-Pod leaf, or a Pod leaf for a
+    /// different incarnation, is refused with [`Error::BadPodIdentity`] and the
+    /// current leaf stays in place.
+    pub fn swap(&self, leaf: &Leaf) -> Result<(), Error> {
+        if pod_identity_of(&leaf.cert)? != self.identity {
+            return Err(Error::BadPodIdentity);
+        }
+        self.inner.swap(leaf)
+    }
+
+    /// The Pod incarnation this resolver presents.
+    pub fn identity(&self) -> &PodIdentity {
+        &self.identity
+    }
+
+    fn get(&self) -> Option<Arc<CertifiedKey>> {
+        let key = self.inner.get();
+        // Defense in depth: `new`/`swap` already refuse non-Pod leaves, but the
+        // leaf is checked again here so presenting one is impossible even if a
+        // future change lets one in.
+        match key.cert.first() {
+            Some(cert) if pod_identity_of(cert).ok().as_ref() == Some(&self.identity) => Some(key),
+            _ => None,
+        }
+    }
+}
+
+impl ResolvesServerCert for PodLeafResolver {
+    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.get()
+    }
+}
+
+impl ResolvesClientCert for PodLeafResolver {
+    fn resolve(&self, _: &[&[u8]], _: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
+        self.get()
+    }
+
+    fn has_certs(&self) -> bool {
+        self.get().is_some()
+    }
+}
+
 /// What a peer trusts: one or more CA certificates (several during a CA rotation window) and a
 /// shared revocation list. Verification here and in the rustls configs it builds use the same
 /// rules: chain to any anchor, extended key usage matching the direction, not expired, not
@@ -1365,10 +1438,41 @@ impl Trust {
     /// Server config that presents the resolver's current leaf and requires a client
     /// certificate that passes [`Trust::verify_client`].
     pub fn server_config(&self, leaf: &Arc<LeafResolver>) -> Result<ServerConfig, Error> {
+        self.server_config_for(leaf.clone(), Endpoint::Node)
+    }
+
+    /// Client config that trusts only this bundle (minus revoked leaves) and presents the
+    /// resolver's current leaf as its client certificate.
+    pub fn client_config(&self, leaf: &Arc<LeafResolver>) -> Result<ClientConfig, Error> {
+        self.client_config_for(leaf.clone(), Endpoint::Node)
+    }
+
+    /// Pod server config: presents the resolver's Pod leaf and requires a client
+    /// certificate that passes [`Trust::verify_pod_client`], so a node, Service or
+    /// CA leaf is rejected as a peer even though it chains to the same CA. This is
+    /// the config a Pod endpoint accepts with; the node [`Trust::server_config`]
+    /// rejects Pod leaves in both directions.
+    pub fn pod_server_config(&self, leaf: &Arc<PodLeafResolver>) -> Result<ServerConfig, Error> {
+        self.server_config_for(leaf.clone(), Endpoint::Pod)
+    }
+
+    /// Pod client config: trusts only this bundle (minus revoked leaves), presents
+    /// the resolver's Pod leaf as its client certificate, and requires the server
+    /// leaf to pass [`Trust::verify_pod_server`] for the dialed Pod identity, so a
+    /// node or Service leaf cannot impersonate the Pod being dialed.
+    pub fn pod_client_config(&self, leaf: &Arc<PodLeafResolver>) -> Result<ClientConfig, Error> {
+        self.client_config_for(leaf.clone(), Endpoint::Pod)
+    }
+
+    fn server_config_for(
+        &self,
+        leaf: Arc<dyn ResolvesServerCert>,
+        endpoint: Endpoint,
+    ) -> Result<ServerConfig, Error> {
         let mut config = ServerConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()?
-            .with_client_cert_verifier(self.client_verifier()?)
-            .with_cert_resolver(leaf.clone());
+            .with_client_cert_verifier(self.client_verifier_for(endpoint)?)
+            .with_cert_resolver(leaf);
         // Session resumption skips certificate verification, so a resumed session would outlive
         // a revocation, a CA rotation and the leaf's expiry. Every connection is verified in full.
         config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
@@ -1376,14 +1480,16 @@ impl Trust {
         Ok(config)
     }
 
-    /// Client config that trusts only this bundle (minus revoked leaves) and presents the
-    /// resolver's current leaf as its client certificate.
-    pub fn client_config(&self, leaf: &Arc<LeafResolver>) -> Result<ClientConfig, Error> {
+    fn client_config_for(
+        &self,
+        leaf: Arc<dyn ResolvesClientCert>,
+        endpoint: Endpoint,
+    ) -> Result<ClientConfig, Error> {
         let mut config = ClientConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()?
             .dangerous()
-            .with_custom_certificate_verifier(self.server_verifier()?)
-            .with_client_cert_resolver(leaf.clone());
+            .with_custom_certificate_verifier(self.server_verifier_for(endpoint)?)
+            .with_client_cert_resolver(leaf);
         // See `server_config`: no resumption, so every connection re-verifies the server.
         config.resumption = rustls::client::Resumption::disabled();
         Ok(config)
@@ -1550,6 +1656,21 @@ pub fn server_config(ca: &CertificateDer<'static>, leaf: &Leaf) -> Result<Server
 /// Client config that trusts only `ca` and presents `leaf` as its client certificate.
 pub fn client_config(ca: &CertificateDer<'static>, leaf: &Leaf) -> Result<ClientConfig, Error> {
     Trust::new(std::slice::from_ref(ca))?.client_config(&LeafResolver::new(leaf)?)
+}
+
+/// Pod server config that presents the Pod `leaf` and requires a Pod client
+/// certificate signed by `ca`; see [`Trust::pod_server_config`]. Fails with
+/// [`Error::BadPodIdentity`] when `leaf` is not a Pod leaf. The leaf is fixed; use
+/// [`Trust::pod_server_config`] with a [`PodLeafResolver`] to hot-swap renewals.
+pub fn pod_server_config(ca: &CertificateDer<'static>, leaf: &Leaf) -> Result<ServerConfig, Error> {
+    Trust::new(std::slice::from_ref(ca))?.pod_server_config(&PodLeafResolver::new(leaf)?)
+}
+
+/// Pod client config that trusts only `ca` and presents the Pod `leaf` as its
+/// client certificate; see [`Trust::pod_client_config`]. Fails with
+/// [`Error::BadPodIdentity`] when `leaf` is not a Pod leaf.
+pub fn pod_client_config(ca: &CertificateDer<'static>, leaf: &Leaf) -> Result<ClientConfig, Error> {
+    Trust::new(std::slice::from_ref(ca))?.pod_client_config(&PodLeafResolver::new(leaf)?)
 }
 
 /// Checks that `cert` chains to `ca` and is valid at `now` for client authentication.
@@ -1724,7 +1845,19 @@ mod tests {
         client: ClientConfig,
         server: ServerConfig,
     ) -> Result<(ClientConnection, ServerConnection), rustls::Error> {
-        let mut c = ClientConnection::new(Arc::new(client), "node-1".try_into().unwrap())?;
+        handshake_named(client, server, "node-1")
+    }
+
+    /// [`handshake`] dialing `server_name` instead of the node tests' `node-1`.
+    fn handshake_named(
+        client: ClientConfig,
+        server: ServerConfig,
+        server_name: &str,
+    ) -> Result<(ClientConnection, ServerConnection), rustls::Error> {
+        let mut c = ClientConnection::new(
+            Arc::new(client),
+            server_name.to_string().try_into().unwrap(),
+        )?;
         let mut s = ServerConnection::new(Arc::new(server))?;
         for _ in 0..20 {
             let mut buf = Vec::new();
@@ -2756,6 +2889,181 @@ mod tests {
         assert!(handshake(
             client_config(ca.cert(), &pod).unwrap(),
             server_config(ca.cert(), &server).unwrap()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn pod_configs_handshake_between_pod_leaves() {
+        let now = SystemTime::now();
+        let ca = Ca::generate("fleetr-ca", now, DAY).unwrap();
+        let trust = Trust::new(&[ca.cert().clone()]).unwrap();
+        let server_id = PodIdentity::new("web-0", 42).unwrap();
+        let client_id = PodIdentity::new("api-0", 7).unwrap();
+        let server = ca.issue_pod(&server_id, now, HOUR).unwrap();
+        let client = ca.issue_pod(&client_id, now, HOUR).unwrap();
+        let (c, s) = handshake_named(
+            trust
+                .pod_client_config(&PodLeafResolver::new(&client).unwrap())
+                .unwrap(),
+            trust
+                .pod_server_config(&PodLeafResolver::new(&server).unwrap())
+                .unwrap(),
+            &server_id.to_string(),
+        )
+        .unwrap();
+        // Each side was presented the other Pod's leaf, not just any leaf.
+        assert_eq!(
+            pod_identity_of(&s.peer_certificates().unwrap()[0]).unwrap(),
+            client_id
+        );
+        assert_eq!(
+            pod_identity_of(&c.peer_certificates().unwrap()[0]).unwrap(),
+            server_id
+        );
+        // The free-function forms build the same configs.
+        handshake_named(
+            pod_client_config(ca.cert(), &client).unwrap(),
+            pod_server_config(ca.cert(), &server).unwrap(),
+            &server_id.to_string(),
+        )
+        .unwrap();
+        // Dialing a different incarnation of the same Pod name is refused: the
+        // presented leaf does not name the dialed identity.
+        assert!(handshake_named(
+            pod_client_config(ca.cert(), &client).unwrap(),
+            pod_server_config(ca.cert(), &server).unwrap(),
+            "pod.web-0.r43",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn pod_resolver_refuses_non_pod_leaves() {
+        let now = SystemTime::now();
+        let ca = Ca::generate("fleetr-ca", now, DAY).unwrap();
+        let trust = Trust::new(&[ca.cert().clone()]).unwrap();
+        let pod_id = PodIdentity::new("web-0", 42).unwrap();
+        let pod = ca.issue_pod(&pod_id, now, HOUR).unwrap();
+        let node = ca.issue("node-1", now, HOUR).unwrap();
+        let svc = ca
+            .issue_service(&ServiceIdentity::new("web").unwrap(), now, HOUR)
+            .unwrap();
+        // A CA certificate paired with a leaf key is still not a Pod leaf.
+        let ca_as_leaf = Leaf {
+            identity: "fleetr-ca".to_string(),
+            serial: 0,
+            usage: Usage::Peer,
+            cert: ca.cert().clone(),
+            key: node.key.clone_key(),
+            not_after: ca.not_after(),
+        };
+        for leaf in [&node, &svc, &ca_as_leaf] {
+            assert!(
+                matches!(PodLeafResolver::new(leaf), Err(Error::BadPodIdentity)),
+                "CN {} must be refused",
+                leaf.identity
+            );
+            assert!(matches!(
+                pod_server_config(ca.cert(), leaf),
+                Err(Error::BadPodIdentity)
+            ));
+            assert!(matches!(
+                pod_client_config(ca.cert(), leaf),
+                Err(Error::BadPodIdentity)
+            ));
+        }
+        // Swap refuses the same leaves, and a Pod leaf for another incarnation,
+        // leaving the current leaf presented; a renewal of the same incarnation
+        // swaps in.
+        let resolver = PodLeafResolver::new(&pod).unwrap();
+        assert_eq!(resolver.identity(), &pod_id);
+        for leaf in [&node, &svc] {
+            assert!(matches!(resolver.swap(leaf), Err(Error::BadPodIdentity)));
+        }
+        let other_incarnation = ca
+            .issue_pod(&PodIdentity::new("web-0", 43).unwrap(), now, HOUR)
+            .unwrap();
+        assert!(matches!(
+            resolver.swap(&other_incarnation),
+            Err(Error::BadPodIdentity)
+        ));
+        let renewed = ca.issue_pod(&pod_id, now, HOUR).unwrap();
+        resolver.swap(&renewed).unwrap();
+        // Even a resolver that somehow holds a non-Pod leaf presents nothing:
+        // both handshake directions fail instead of presenting it.
+        let poisoned = Arc::new(PodLeafResolver {
+            inner: LeafResolver::new(&node).unwrap(),
+            identity: pod_id.clone(),
+        });
+        assert!(!ResolvesClientCert::has_certs(poisoned.as_ref()));
+        let peer = ca
+            .issue_pod(&PodIdentity::new("api-0", 7).unwrap(), now, HOUR)
+            .unwrap();
+        assert!(handshake_named(
+            pod_client_config(ca.cert(), &peer).unwrap(),
+            trust.pod_server_config(&poisoned).unwrap(),
+            &pod_id.to_string(),
+        )
+        .is_err());
+        assert!(handshake_named(
+            trust.pod_client_config(&poisoned).unwrap(),
+            pod_server_config(ca.cert(), &pod).unwrap(),
+            &pod_id.to_string(),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn pod_configs_reject_non_pod_peers() {
+        let now = SystemTime::now();
+        let ca = Ca::generate("fleetr-ca", now, DAY).unwrap();
+        let pod_id = PodIdentity::new("web-0", 42).unwrap();
+        let pod = ca.issue_pod(&pod_id, now, HOUR).unwrap();
+        let node = ca.issue("node-1", now, HOUR).unwrap();
+        let svc = ca
+            .issue_service(&ServiceIdentity::new("web").unwrap(), now, HOUR)
+            .unwrap();
+        // A node or Service leaf presented as the client certificate of a Pod
+        // endpoint is rejected by the Pod verifier, live.
+        for leaf in [&node, &svc] {
+            assert!(handshake_named(
+                client_config(ca.cert(), leaf).unwrap(),
+                pod_server_config(ca.cert(), &pod).unwrap(),
+                &pod_id.to_string(),
+            )
+            .is_err());
+        }
+        // A node or Service leaf presented as the server certificate to a Pod
+        // client is rejected even when dialed by its own exact name.
+        assert!(handshake_named(
+            pod_client_config(ca.cert(), &pod).unwrap(),
+            server_config(ca.cert(), &node).unwrap(),
+            "node-1",
+        )
+        .is_err());
+        assert!(handshake_named(
+            pod_client_config(ca.cert(), &pod).unwrap(),
+            server_config(ca.cert(), &svc).unwrap(),
+            "svc.web",
+        )
+        .is_err());
+        // Revocation reaches the Pod configs too: a revoked Pod client leaf is
+        // refused by a Pod server that shares the revocation list.
+        let peer = ca
+            .issue_pod(&PodIdentity::new("api-0", 7).unwrap(), now, HOUR)
+            .unwrap();
+        let revoked = SharedRevocations::default();
+        revoked.revoke_leaf(&peer).unwrap();
+        let trust = Trust::new(&[ca.cert().clone()])
+            .unwrap()
+            .with_revocations(revoked);
+        assert!(handshake_named(
+            pod_client_config(ca.cert(), &peer).unwrap(),
+            trust
+                .pod_server_config(&PodLeafResolver::new(&pod).unwrap())
+                .unwrap(),
+            &pod_id.to_string(),
         )
         .is_err());
     }
