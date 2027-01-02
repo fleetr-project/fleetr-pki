@@ -1405,6 +1405,81 @@ impl ResolvesClientCert for PodLeafResolver {
     }
 }
 
+/// The Service counterpart of [`LeafResolver`]: holds the current leaf of one
+/// Service for [`Trust::service_server_config`] / [`Trust::service_client_config`],
+/// so a Service endpoint cannot accidentally present a Pod, node or CA leaf.
+/// Construction and [`ServiceLeafResolver::swap`] refuse any leaf that is not a
+/// well-formed Service leaf for the same Service (see [`service_identity_of`]); a
+/// renewal keeps the identity and swaps in, a leaf for another Service does not.
+/// The resolvers re-check the leaf before presenting it, so even a leaf that
+/// somehow bypassed those checks is never presented.
+pub struct ServiceLeafResolver {
+    inner: Arc<LeafResolver>,
+    identity: ServiceIdentity,
+}
+
+impl fmt::Debug for ServiceLeafResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ServiceLeafResolver")
+    }
+}
+
+impl ServiceLeafResolver {
+    /// Fails with [`Error::BadServiceIdentity`] when `leaf` is not a well-formed
+    /// Service leaf. The Service it names is pinned for the resolver's lifetime.
+    pub fn new(leaf: &Leaf) -> Result<Arc<ServiceLeafResolver>, Error> {
+        Ok(Arc::new(ServiceLeafResolver {
+            identity: service_identity_of(&leaf.cert)?,
+            inner: LeafResolver::new(leaf)?,
+        }))
+    }
+
+    /// Makes `leaf` — a renewal for the same Service — the certificate presented
+    /// from the next handshake on. A non-Service leaf, or a Service leaf for a
+    /// different Service, is refused with [`Error::BadServiceIdentity`] and the
+    /// current leaf stays in place.
+    pub fn swap(&self, leaf: &Leaf) -> Result<(), Error> {
+        if service_identity_of(&leaf.cert)? != self.identity {
+            return Err(Error::BadServiceIdentity);
+        }
+        self.inner.swap(leaf)
+    }
+
+    /// The Service this resolver presents.
+    pub fn identity(&self) -> &ServiceIdentity {
+        &self.identity
+    }
+
+    fn get(&self) -> Option<Arc<CertifiedKey>> {
+        let key = self.inner.get();
+        // Defense in depth: `new`/`swap` already refuse non-Service leaves, but
+        // the leaf is checked again here so presenting one is impossible even if
+        // a future change lets one in.
+        match key.cert.first() {
+            Some(cert) if service_identity_of(cert).ok().as_ref() == Some(&self.identity) => {
+                Some(key)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl ResolvesServerCert for ServiceLeafResolver {
+    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.get()
+    }
+}
+
+impl ResolvesClientCert for ServiceLeafResolver {
+    fn resolve(&self, _: &[&[u8]], _: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
+        self.get()
+    }
+
+    fn has_certs(&self) -> bool {
+        self.get().is_some()
+    }
+}
+
 /// What a peer trusts: one or more CA certificates (several during a CA rotation window) and a
 /// shared revocation list. Verification here and in the rustls configs it builds use the same
 /// rules: chain to any anchor, extended key usage matching the direction, not expired, not
@@ -1584,6 +1659,31 @@ impl Trust {
     /// node or Service leaf cannot impersonate the Pod being dialed.
     pub fn pod_client_config(&self, leaf: &Arc<PodLeafResolver>) -> Result<ClientConfig, Error> {
         self.client_config_for(leaf.clone(), Endpoint::Pod)
+    }
+
+    /// Service server config: presents the resolver's Service leaf and requires a
+    /// client certificate that passes [`Trust::verify_service_client`], so a Pod,
+    /// node or CA leaf is rejected as a peer even though it chains to the same CA.
+    /// Session resumption is disabled, as in every config this crate builds. This
+    /// is the config a Service endpoint accepts with; the node
+    /// [`Trust::server_config`] rejects Service leaves in both directions.
+    pub fn service_server_config(
+        &self,
+        leaf: &Arc<ServiceLeafResolver>,
+    ) -> Result<ServerConfig, Error> {
+        self.server_config_for(leaf.clone(), Endpoint::Service)
+    }
+
+    /// Service client config: trusts only this bundle (minus revoked leaves),
+    /// presents the resolver's Service leaf as its client certificate, and
+    /// requires the server leaf to pass [`Trust::verify_service_server`] for the
+    /// dialed Service identity, so a Pod or node leaf cannot impersonate the
+    /// Service being dialed. Session resumption is disabled.
+    pub fn service_client_config(
+        &self,
+        leaf: &Arc<ServiceLeafResolver>,
+    ) -> Result<ClientConfig, Error> {
+        self.client_config_for(leaf.clone(), Endpoint::Service)
     }
 
     fn server_config_for(
@@ -1793,6 +1893,28 @@ pub fn pod_server_config(ca: &CertificateDer<'static>, leaf: &Leaf) -> Result<Se
 /// [`Error::BadPodIdentity`] when `leaf` is not a Pod leaf.
 pub fn pod_client_config(ca: &CertificateDer<'static>, leaf: &Leaf) -> Result<ClientConfig, Error> {
     Trust::new(std::slice::from_ref(ca))?.pod_client_config(&PodLeafResolver::new(leaf)?)
+}
+
+/// Service server config that presents the Service `leaf` and requires a Service
+/// client certificate signed by `ca`; see [`Trust::service_server_config`]. Fails
+/// with [`Error::BadServiceIdentity`] when `leaf` is not a Service leaf. The leaf
+/// is fixed; use [`Trust::service_server_config`] with a [`ServiceLeafResolver`]
+/// to hot-swap renewals.
+pub fn service_server_config(
+    ca: &CertificateDer<'static>,
+    leaf: &Leaf,
+) -> Result<ServerConfig, Error> {
+    Trust::new(std::slice::from_ref(ca))?.service_server_config(&ServiceLeafResolver::new(leaf)?)
+}
+
+/// Service client config that trusts only `ca` and presents the Service `leaf` as
+/// its client certificate; see [`Trust::service_client_config`]. Fails with
+/// [`Error::BadServiceIdentity`] when `leaf` is not a Service leaf.
+pub fn service_client_config(
+    ca: &CertificateDer<'static>,
+    leaf: &Leaf,
+) -> Result<ClientConfig, Error> {
+    Trust::new(std::slice::from_ref(ca))?.service_client_config(&ServiceLeafResolver::new(leaf)?)
 }
 
 /// Checks that `cert` chains to `ca` and is valid at `now` for client authentication.
@@ -3355,6 +3477,217 @@ mod tests {
                 .pod_server_config(&PodLeafResolver::new(&pod).unwrap())
                 .unwrap(),
             &pod_id.to_string(),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn service_configs_handshake_between_service_leaves() {
+        let now = SystemTime::now();
+        let ca = Ca::generate("fleetr-ca", now, DAY).unwrap();
+        let trust = Trust::new(&[ca.cert().clone()]).unwrap();
+        let server_id = ServiceIdentity::new("web").unwrap();
+        let client_id = ServiceIdentity::new("api").unwrap();
+        let server = ca.issue_service(&server_id, now, HOUR).unwrap();
+        let client = ca.issue_service(&client_id, now, HOUR).unwrap();
+        let (c, s) = handshake_named(
+            trust
+                .service_client_config(&ServiceLeafResolver::new(&client).unwrap())
+                .unwrap(),
+            trust
+                .service_server_config(&ServiceLeafResolver::new(&server).unwrap())
+                .unwrap(),
+            &server_id.to_string(),
+        )
+        .unwrap();
+        // Each side was presented the other Service's leaf, pinned to exactly
+        // that Service, not just any leaf.
+        let presented_client = &s.peer_certificates().unwrap()[0];
+        assert_eq!(service_identity_of(presented_client).unwrap(), client_id);
+        assert_eq!(
+            trust.verify_service_client(presented_client, now).unwrap(),
+            client_id
+        );
+        assert_eq!(
+            service_identity_of(&c.peer_certificates().unwrap()[0]).unwrap(),
+            server_id
+        );
+        // The free-function forms build the same configs.
+        handshake_named(
+            service_client_config(ca.cert(), &client).unwrap(),
+            service_server_config(ca.cert(), &server).unwrap(),
+            &server_id.to_string(),
+        )
+        .unwrap();
+        // Dialing a different Service than the presented leaf names is refused.
+        assert!(handshake_named(
+            service_client_config(ca.cert(), &client).unwrap(),
+            service_server_config(ca.cert(), &server).unwrap(),
+            "svc.other",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn service_resolver_refuses_non_service_leaves() {
+        let now = SystemTime::now();
+        let ca = Ca::generate("fleetr-ca", now, DAY).unwrap();
+        let trust = Trust::new(&[ca.cert().clone()]).unwrap();
+        let web_id = ServiceIdentity::new("web").unwrap();
+        let web = ca.issue_service(&web_id, now, HOUR).unwrap();
+        let other = ca
+            .issue_service(&ServiceIdentity::new("api").unwrap(), now, HOUR)
+            .unwrap();
+        let pod = ca
+            .issue_pod(&PodIdentity::new("web-0", 42).unwrap(), now, HOUR)
+            .unwrap();
+        let node = ca.issue("node-1", now, HOUR).unwrap();
+        // A CA certificate paired with a leaf key is still not a Service leaf.
+        let ca_as_leaf = Leaf {
+            identity: "fleetr-ca".to_string(),
+            serial: 0,
+            usage: Usage::Peer,
+            cert: ca.cert().clone(),
+            key: node.key.clone_key(),
+            not_after: ca.not_after(),
+        };
+        for leaf in [&pod, &node, &ca_as_leaf] {
+            assert!(
+                matches!(
+                    ServiceLeafResolver::new(leaf),
+                    Err(Error::BadServiceIdentity)
+                ),
+                "CN {} must be refused",
+                leaf.identity
+            );
+            assert!(matches!(
+                service_server_config(ca.cert(), leaf),
+                Err(Error::BadServiceIdentity)
+            ));
+            assert!(matches!(
+                service_client_config(ca.cert(), leaf),
+                Err(Error::BadServiceIdentity)
+            ));
+        }
+        // Swap refuses the same leaves and a leaf for another Service, leaving
+        // the current leaf presented; a renewal for the same Service swaps in.
+        let resolver = ServiceLeafResolver::new(&web).unwrap();
+        assert_eq!(resolver.identity(), &web_id);
+        for leaf in [&pod, &node, &other] {
+            assert!(matches!(
+                resolver.swap(leaf),
+                Err(Error::BadServiceIdentity)
+            ));
+        }
+        let renewed = ca.issue_service(&web_id, now, HOUR).unwrap();
+        resolver.swap(&renewed).unwrap();
+        assert!(matches!(
+            resolver.swap(&other),
+            Err(Error::BadServiceIdentity)
+        ));
+        // After the refused swap the renewed web leaf is still what a peer is
+        // presented, byte for byte.
+        let peer = ca
+            .issue_service(&ServiceIdentity::new("api").unwrap(), now, HOUR)
+            .unwrap();
+        let (_, s) = handshake_named(
+            trust.service_client_config(&resolver).unwrap(),
+            service_server_config(ca.cert(), &peer).unwrap(),
+            "svc.api",
+        )
+        .unwrap();
+        assert_eq!(s.peer_certificates().unwrap()[0], renewed.cert);
+        // Even a resolver that somehow holds a non-Service leaf presents
+        // nothing: both handshake directions fail instead of presenting it.
+        let poisoned = Arc::new(ServiceLeafResolver {
+            inner: LeafResolver::new(&node).unwrap(),
+            identity: web_id.clone(),
+        });
+        assert!(!ResolvesClientCert::has_certs(poisoned.as_ref()));
+        assert!(handshake_named(
+            service_client_config(ca.cert(), &peer).unwrap(),
+            trust.service_server_config(&poisoned).unwrap(),
+            &web_id.to_string(),
+        )
+        .is_err());
+        assert!(handshake_named(
+            trust.service_client_config(&poisoned).unwrap(),
+            service_server_config(ca.cert(), &web).unwrap(),
+            &web_id.to_string(),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn service_configs_reject_non_service_peers() {
+        let now = SystemTime::now();
+        let ca = Ca::generate("fleetr-ca", now, DAY).unwrap();
+        let trust = Trust::new(&[ca.cert().clone()]).unwrap();
+        let web_id = ServiceIdentity::new("web").unwrap();
+        let web = ca.issue_service(&web_id, now, HOUR).unwrap();
+        let other = ca
+            .issue_service(&ServiceIdentity::new("api").unwrap(), now, HOUR)
+            .unwrap();
+        let pod = ca
+            .issue_pod(&PodIdentity::new("web-0", 42).unwrap(), now, HOUR)
+            .unwrap();
+        let node = ca.issue("node-1", now, HOUR).unwrap();
+        // The verifiers refuse Pod, node and other-Service leaves directly.
+        for leaf in [&pod, &node] {
+            assert!(trust.verify_service_client(&leaf.cert, now).is_err());
+            assert!(trust
+                .verify_service_server(&leaf.cert, &web_id, now)
+                .is_err());
+        }
+        assert!(trust
+            .verify_service_server(&other.cert, &web_id, now)
+            .is_err());
+        // A Pod or node leaf presented as the client certificate of a Service
+        // endpoint is rejected by the Service verifier, live. The node case is
+        // the one that fails if the Service configs ever fall back to the
+        // generic peer (node) verifiers, which accept node leaves.
+        for leaf in [&pod, &node] {
+            assert!(handshake_named(
+                client_config(ca.cert(), leaf).unwrap(),
+                service_server_config(ca.cert(), &web).unwrap(),
+                &web_id.to_string(),
+            )
+            .is_err());
+        }
+        // A Pod or node leaf presented as the server certificate to a Service
+        // client is rejected even when dialed by its own exact name.
+        assert!(handshake_named(
+            service_client_config(ca.cert(), &web).unwrap(),
+            server_config(ca.cert(), &node).unwrap(),
+            "node-1",
+        )
+        .is_err());
+        assert!(handshake_named(
+            service_client_config(ca.cert(), &web).unwrap(),
+            pod_server_config(ca.cert(), &pod).unwrap(),
+            "pod.web-0.r42",
+        )
+        .is_err());
+        // Another Service's leaf cannot impersonate the dialed Service.
+        assert!(handshake_named(
+            service_client_config(ca.cert(), &web).unwrap(),
+            service_server_config(ca.cert(), &other).unwrap(),
+            &web_id.to_string(),
+        )
+        .is_err());
+        // Revocation reaches the Service configs too: a revoked Service client
+        // leaf is refused by a Service server sharing the revocation list.
+        let revoked = SharedRevocations::default();
+        revoked.revoke_leaf(&other).unwrap();
+        let trust = Trust::new(&[ca.cert().clone()])
+            .unwrap()
+            .with_revocations(revoked);
+        assert!(handshake_named(
+            service_client_config(ca.cert(), &other).unwrap(),
+            trust
+                .service_server_config(&ServiceLeafResolver::new(&web).unwrap())
+                .unwrap(),
+            &web_id.to_string(),
         )
         .is_err());
     }
