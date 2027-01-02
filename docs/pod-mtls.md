@@ -1,11 +1,12 @@
 # Pod-to-Pod mTLS: design and first slice
 
 Status: design plus the crate-side primitives described under "Implemented in this
-crate". Nothing here enables Pod traffic yet: Pod networking, Service issuance
-policy and agent injection do not exist, and until they do no Pod or Service leaf
-may be issued for real traffic (see "Precondition"). This document is the deliverable of
-fleetr-project/fleetr-pki#7; the remaining work is listed under "Child issues" for the
-planner to file.
+crate", including the Pod and Service TLS configs and leaf resolvers. The issuance
+endpoints that sign Pod and Service CSRs have landed outside this crate
+(fleetr-project/fleetr#306 and fleetr-project/fleetr#308 install the issuers in the
+server); agent delivery and renewal wiring for Service leaves, and revocation
+distribution, remain outside this crate (see "Child issues"). This document is the
+deliverable of fleetr-project/fleetr-pki#7.
 
 ## Identity
 
@@ -44,9 +45,10 @@ pod.<name>.r<create_revision>     e.g. pod.web-0.r42
   is equally strict: exactly `svc.<name>`, no extra labels, no other case. The
   primitives are implemented (`ServiceIdentity`, `Usage::Service`,
   `Ca::issue_service`, `service_identity_of`, `Trust::verify_service_client` /
-  `verify_service_server`); how a Service leaf is issued — to which Pods, with
-  what lifetime, CSR-based or not — is issuance policy still to be decided (child
-  issue 6 below), and stays out of this crate. `Ca::issue_with` refuses the
+  `verify_service_server`, `Trust::service_server_config` /
+  `service_client_config` with `ServiceLeafResolver`); the issuance endpoint that
+  signs Service CSRs has landed outside this crate (child issue 6 below), and
+  issuance policy stays out of this crate. `Ca::issue_with` refuses the
   `pod.` prefix for non-Pod usages and the `svc.` prefix for non-Service usages,
   so no node, agent or admin leaf can squat either namespace.
 
@@ -153,10 +155,13 @@ plus the OU marker, in the verifiers of this crate:
   and renewal keeps the usage.
 
 Limit, stated plainly: a generic TLS stack that does not use this crate's
-verifiers sees only the EKUs and would accept a Pod leaf as a peer leaf. Every
-fleetr endpoint must therefore verify through `Trust`; an endpoint that builds its
-own webpki verifier silently drops the separation. The Pod TLS configs below make
-the right thing the easy thing for Pod endpoints.
+verifiers sees only the EKUs and would accept a Pod or Service leaf as a peer
+leaf. Every fleetr endpoint must therefore verify through `Trust`; an endpoint
+that builds its own webpki verifier silently drops the separation. The Pod and
+Service TLS configs below make the right thing the easy thing for Pod and Service
+endpoints: a Service endpoint that hand-rolls its rustls config instead of using
+`Trust::service_server_config` / `service_client_config` drops the separation
+just as silently.
 
 Authorization between Pods (which Pod may talk to which) is not decided here; a
 verified Pod identity is the input such a policy would consume, and it is out of
@@ -205,6 +210,14 @@ Pod mTLS is meaningful only once Pod networking and Service identity exist
 - `service_identity_of` and `Trust::verify_service_client` /
   `verify_service_server`: the Service counterparts of the Pod helpers,
   returning/pinning the Service name.
+- `generate_service_csr`: the agent-side counterpart of `generate_pod_csr` — a
+  fresh key pair and an identity-less CSR; only the CSR is sent for signing.
+- `Trust::service_server_config` / `service_client_config`
+  (fleetr-project/fleetr-pki#26): rustls configs built on the Service verifiers,
+  with session resumption disabled like the node and Pod configs. They present
+  through `ServiceLeafResolver`, which pins one Service name and refuses to
+  present a non-Service leaf (Pod, node or CA) or a leaf for another Service, at
+  construction, at renewal swap, and again at presentation time.
 - Pod- and Service-leaf rejection in the existing client/server verifiers and
   rustls configs.
 - PEM reload and renewal preserve the Pod and Service usages.
@@ -234,8 +247,8 @@ close; cross-repo children are listed for the planner to file in their repos.
    fleetr-pki/fleetr-agent companions as needed. Push `SharedRevocations` updates
    on Pod deletion/reschedule so revocation lands before leaf expiry. Depends on:
    children 3, 4.
-6. **Service identity issuance** — fleetr-api/fleetr-ctrl companions. The
-   crate-side primitives are done (fleetr-project/fleetr-pki#16); decide
-   `svc.<name>` issuance policy (which Pods may hold it, lifetime, CSR-based or
-   not, rotation on endpoint change) once the Service resource exists. Depends
-   on: the Service resource from fleetr-project/fleetr-runtime#14.
+6. ~~**Service identity issuance**~~ — the crate-side primitives are done
+   (fleetr-project/fleetr-pki#16, CSR generation and signing, and the Service TLS
+   configs in fleetr-project/fleetr-pki#26) and the Service CSR issuer endpoint
+   has landed in the server (fleetr-project/fleetr#308). Agent delivery and
+   renewal wiring for Service leaves remains outside this crate.
