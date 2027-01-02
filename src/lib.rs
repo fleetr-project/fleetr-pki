@@ -1165,8 +1165,32 @@ fn serial_of(cert: &CertificateDer<'_>) -> Result<u128, rustls::Error> {
     Ok(raw.iter().fold(0u128, |acc, b| (acc << 8) | u128::from(*b)))
 }
 
+/// Maximum number of entries [`RevocationList::merge_serials`] will grow a list to.
+///
+/// Reasoning: Pod/Service leaves live at most one hour and the issuers cap unexpired leaves at
+/// 8 per Pod incarnation / Service holder, so a fetched revoked set names at most 8 serials per
+/// holder whose leaf could still be presented. 65,536 entries therefore cover every unexpired
+/// revoked leaf of 8,192 holders at once, while bounding a buggy or hostile server response to a
+/// few megabytes of map entries (merged entries carry no identity string). Merging never prunes,
+/// so a long-lived list can still reach the cap through accumulated churn; refusals are reported
+/// in [`MergeSerials::refused`] rather than dropped silently, so the caller can log it and the
+/// one-hour leaf expiry remains the backstop for any serial that could not be recorded.
+pub const MAX_REVOCATION_ENTRIES: usize = 65_536;
+
+/// Outcome of [`RevocationList::merge_serials`]: how many serials were newly recorded, and how
+/// many were refused because the list was already at [`MAX_REVOCATION_ENTRIES`]. Serials that
+/// were already present count as neither, so re-merging the same set reports `added == 0` and
+/// `refused == 0` even at the cap.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MergeSerials {
+    pub added: usize,
+    pub refused: usize,
+}
+
 /// Serials of revoked leaves, each with the identity it was issued to (for operators reading the
 /// list). Serials are random 128-bit values, so a serial alone names one certificate across CAs.
+/// Entries merged from a fetched serial set have an empty identity: the serial is known, the
+/// holder is not.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RevocationList {
     entries: BTreeMap<u128, String>,
@@ -1188,6 +1212,30 @@ impl RevocationList {
 
     pub fn revoke_leaf(&mut self, leaf: &Leaf) -> Result<(), Error> {
         self.revoke(leaf.serial, &leaf.identity)
+    }
+
+    /// Merges fetched revoked `serials` into the list, without identities. The merge is
+    /// monotonic and idempotent: it only adds entries, never removes one, and a serial already
+    /// present keeps its known identity, so a stale or partial fetch can never un-revoke a
+    /// serial an earlier fetch (or a local [`RevocationList::revoke_leaf`]) recorded. Growth is
+    /// bounded by [`MAX_REVOCATION_ENTRIES`]: once the list holds that many entries, further
+    /// new serials are refused and counted in [`MergeSerials::refused`]; serials already
+    /// present are unaffected by the cap. The cap bounds merging only — [`RevocationList::revoke`]
+    /// and [`SharedRevocations::replace`] semantics are unchanged.
+    pub fn merge_serials(&mut self, serials: impl IntoIterator<Item = u128>) -> MergeSerials {
+        let mut outcome = MergeSerials::default();
+        for serial in serials {
+            if self.entries.contains_key(&serial) {
+                continue;
+            }
+            if self.entries.len() >= MAX_REVOCATION_ENTRIES {
+                outcome.refused += 1;
+                continue;
+            }
+            self.entries.insert(serial, String::new());
+            outcome.added += 1;
+        }
+        outcome
     }
 
     pub fn is_revoked(&self, serial: u128) -> bool {
@@ -1240,6 +1288,17 @@ impl SharedRevocations {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .revoke_leaf(leaf)
+    }
+
+    /// Merges fetched revoked `serials` into the shared list under one write lock, so live
+    /// verifiers see the whole fetch at once. Monotonic, idempotent and capped exactly as
+    /// [`RevocationList::merge_serials`]; a non-zero [`MergeSerials::refused`] means the cap
+    /// was hit and those serials are not recorded.
+    pub fn merge_serials(&self, serials: impl IntoIterator<Item = u128>) -> MergeSerials {
+        self.0
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .merge_serials(serials)
     }
 
     /// Replaces the whole list, e.g. after reloading it from disk.
@@ -2345,6 +2404,136 @@ mod tests {
             ));
         }
         assert!(RevocationList::from_text("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn merge_serials_is_monotonic_idempotent_and_keeps_identities() {
+        let ca = Ca::generate("fleetr-ca", t0(), DAY).unwrap();
+        let known = ca.issue("node-1", t0(), HOUR).unwrap();
+        let mut list = RevocationList::new();
+        list.revoke_leaf(&known).unwrap();
+
+        // A fetched set overlapping a locally revoked leaf: only the new serials are added,
+        // the known identity is not overwritten with the merged empty one.
+        let outcome = list.merge_serials([known.serial, 111, 222]);
+        assert_eq!(
+            outcome,
+            MergeSerials {
+                added: 2,
+                refused: 0
+            }
+        );
+        assert_eq!(list.entries[&known.serial], "node-1");
+        assert_eq!(list.entries[&111], "");
+        assert_eq!(list.len(), 3);
+
+        // Idempotent, including duplicates inside one merge.
+        assert_eq!(
+            list.merge_serials([known.serial, 111, 222]),
+            MergeSerials {
+                added: 0,
+                refused: 0
+            }
+        );
+        assert_eq!(
+            list.merge_serials([333, 333]),
+            MergeSerials {
+                added: 1,
+                refused: 0
+            }
+        );
+        assert_eq!(list.len(), 4);
+
+        // Monotonic: a later fetch omitting earlier serials never un-revokes them.
+        assert_eq!(
+            list.merge_serials([444]),
+            MergeSerials {
+                added: 1,
+                refused: 0
+            }
+        );
+        for serial in [known.serial, 111, 222, 333, 444] {
+            assert!(list.is_revoked(serial), "serial {serial} un-revoked");
+        }
+
+        // Identity-less merged entries round-trip through the text form unchanged.
+        let text = list.to_text();
+        assert!(text.contains(&format!("{:032x} \n", 111u128)));
+        assert_eq!(RevocationList::from_text(&text).unwrap(), list);
+    }
+
+    #[test]
+    fn merge_serials_refuses_past_the_cap_and_reports_it() {
+        let mut list = RevocationList::new();
+        let fill = list.merge_serials(0..(MAX_REVOCATION_ENTRIES as u128 - 1));
+        assert_eq!(
+            fill,
+            MergeSerials {
+                added: MAX_REVOCATION_ENTRIES - 1,
+                refused: 0
+            }
+        );
+        // Exactly at the cap the last serial fits; the next new one is refused, not recorded.
+        let outcome = list.merge_serials([u128::MAX - 1, u128::MAX]);
+        assert_eq!(
+            outcome,
+            MergeSerials {
+                added: 1,
+                refused: 1
+            }
+        );
+        assert_eq!(list.len(), MAX_REVOCATION_ENTRIES);
+        assert!(list.is_revoked(u128::MAX - 1));
+        assert!(!list.is_revoked(u128::MAX));
+        // At the cap, already-present serials are neither added nor refused, and a repeated
+        // refused serial is reported again rather than silently absorbed.
+        assert_eq!(
+            list.merge_serials([0, u128::MAX - 1]),
+            MergeSerials {
+                added: 0,
+                refused: 0
+            }
+        );
+        assert_eq!(
+            list.merge_serials([u128::MAX]),
+            MergeSerials {
+                added: 0,
+                refused: 1
+            }
+        );
+        assert_eq!(list.len(), MAX_REVOCATION_ENTRIES);
+    }
+
+    #[test]
+    fn merged_serial_is_rejected_by_a_live_trust_verifier() {
+        let ca = Ca::generate("fleetr-ca", t0(), DAY).unwrap();
+        let bad = ca.issue("node-1", t0(), HOUR).unwrap();
+        let good = ca.issue("node-2", t0(), HOUR).unwrap();
+        let revoked = SharedRevocations::default();
+        let trust = Trust::new(&[ca.cert().clone()])
+            .unwrap()
+            .with_revocations(revoked.clone());
+        trust.verify_client(&bad.cert, t0()).unwrap();
+
+        // The serial arrives by fetch after the config was built, with no identity attached.
+        let outcome = revoked.merge_serials([bad.serial]);
+        assert_eq!(
+            outcome,
+            MergeSerials {
+                added: 1,
+                refused: 0
+            }
+        );
+        assert!(is_revoked_err(trust.verify_client(&bad.cert, t0())));
+        assert!(is_revoked_err(trust.verify_server(
+            &bad.cert,
+            "node-1",
+            t0()
+        )));
+        trust.verify_client(&good.cert, t0()).unwrap();
+        // A later fetch that omits the serial does not resurrect the leaf.
+        revoked.merge_serials([good.serial ^ 1]);
+        assert!(is_revoked_err(trust.verify_client(&bad.cert, t0())));
     }
 
     #[test]
